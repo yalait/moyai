@@ -78,7 +78,10 @@ export class MattermostRouting {
       const destination = /^([a-z0-9]{26})\s+\S/i.exec(command.args)?.[1]
       if (!destination) return "Use `!post-to <channel-id> <task>`."
       if (!(ref.direct ? sender.allowTools : sender.allowChannelTools)) return "Enable tools for this conversation in Moyai first."
-      if (!await this.client.canPostTo(destination, sender.senderId, this.signal).catch(() => false)) return "Choose a channel you and the bot both belong to."
+      const access = await this.client.postAccess(destination, sender.senderId, this.signal).catch(() => undefined)
+      if (!access) return "Could not check Mattermost access. Try again later."
+      if (access === "bot_not_in_channel") return "Invite the bot to this channel before using `!post-to`."
+      if (access !== "allowed") return "Choose a channel you and the bot both belong to."
       return { owner: sender, source: { mattermostTarget: destination },
         configure: async session => session?.botId ? "Send `!new` first. Bot sessions cannot post to other channels." : undefined }
     }
