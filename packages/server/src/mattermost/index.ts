@@ -52,6 +52,7 @@ export class MattermostChat extends AgentChatSurface {
     this.receiver = new MattermostReceiver(settings, this.client, store, pool, async message => {
       if (message.text) return this.handleMessage(message, {
         route: sender => routing.route(message, sender),
+        turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
         loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
           ? () => this.threadContext(message) : undefined,
         loadUploads: message.files.length ? sender => stageFiles(this.client, store, message, sender, this.abort.signal) : undefined,

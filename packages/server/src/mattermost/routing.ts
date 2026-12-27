@@ -1,5 +1,6 @@
 import { canSyncToChat, type Session } from "@moyai/shared"
 import type { ChatSessions } from "../agentchat/commands.js"
+import { chatSwitch, SessionCatalog } from "../agentchat/session-catalog.js"
 import type { AgentChatConfig, AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
@@ -19,12 +20,14 @@ const help = [
 ].join("\n")
 
 export class MattermostRouting {
+  readonly catalog: SessionCatalog
   private readonly commands: MattermostCommands
   private readonly box: SecretBox
   constructor(private readonly store: Store, config: AgentChatConfig, sessions: ChatSessions,
     private readonly messages: WorkspaceMessages, deps: AgentChatDeps, private readonly client: MattermostClient,
     private readonly signal: AbortSignal) {
-    this.commands = new MattermostCommands(store, config, sessions, messages, deps)
+    this.catalog = new SessionCatalog(store, sessions, deps.listModels, config)
+    this.commands = new MattermostCommands(store, config, sessions, messages, deps, this.catalog)
     this.box = new SecretBox(config.sessionSecret)
   }
 
@@ -38,7 +41,7 @@ export class MattermostRouting {
     const access = thread && await read()
     if (access && access.owner !== sender.senderId && access.members[sender.senderId] === sender.linkId) {
       // Delegation is for prompts only, never for settings, files or approval actions.
-      if (command || access.asleep || message.files.length) return
+      if (command || access.asleep || message.files.length || this.catalog.isChatCommand(text)) return
       const owner = await this.messages.profile(installation, access.owner)
       if (!owner || owner.linkId !== access.link || owner.account.teamId !== sender.account.teamId) return
       const allowed = async () => {
@@ -61,11 +64,14 @@ export class MattermostRouting {
       })
     }
     if (!command) {
-      if (!ref.direct) return { owner: sender }
-      return { owner: sender, configure: async session => {
+      const chat = !message.files.length && chatSwitch(text)
+      const route: ConversationRoute = chat ? this.commands.switchRoute(message, sender, chat) : { owner: sender }
+      if (!ref.direct) return route
+      return { ...route, configure: async session => {
         if (session?.botId && !await this.ownedBot(sender, session.botId)) {
           return "This bot is unavailable. Send `!new` to disconnect it."
         }
+        return route.configure?.(session)
       } }
     }
     if (command.action === "post-to") {

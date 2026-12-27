@@ -1,9 +1,9 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, type Session } from "@moyai/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import { enabledHarnesses, readHarnessPolicy } from "../harness-policy.js"
 import { ProfileStore } from "../profiles.js"
 import { parseSessionCommand, type ChatSessions, type SessionCommand } from "../agentchat/commands.js"
-import { goalCommand, matchHarness, modelIdMax, setSessionModel } from "../agentchat/session-actions.js"
+import { goalCommand, setSessionModel } from "../agentchat/session-actions.js"
+import type { ChatSwitch, SessionCatalog } from "../agentchat/session-catalog.js"
 import type { AgentChatConfig, AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage, AgentChatReply } from "../agentchat/types.js"
 import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
@@ -15,6 +15,7 @@ const help = [
   "`!goal <objective>` · `!goal status|pause|resume|cancel` · `!pin` · `!unpin` · `!flag <feedback>`",
   "`!new` detaches this conversation. The next prompt starts a fresh session. Your old session stays in Moyai.",
   "To choose an agent before sending a task, send `!harness codex` or `!harness codex <model-id>` first.",
+  "You can omit the model provider or say `switch to codex` or `use codex with <model-id>`.",
 ].join("\n")
 
 type Command = SessionCommand | { action: "new"; args: string }
@@ -64,14 +65,8 @@ export class MattermostCommands {
   private readonly profiles: ProfileStore
   constructor(private readonly store: Store, private readonly config: AgentChatConfig,
     private readonly sessions: ChatSessions, private readonly messages: WorkspaceMessages,
-    private readonly deps: AgentChatDeps) {
+    private readonly deps: AgentChatDeps, private readonly catalog: SessionCatalog) {
     this.profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
-  }
-
-  private async catalog({ account }: SenderProfile) {
-    const { disabled } = await readHarnessPolicy(this.store, account, this.config)
-    return await this.sessions.listEnabledHarnesses?.(disabled)
-      ?? enabledHarnesses(this.sessions.listHarnesses?.() ?? DEFAULT_HARNESSES, disabled)
   }
 
   private async models({ account }: SenderProfile) {
@@ -79,7 +74,7 @@ export class MattermostCommands {
     return models?.map(model => model.id) ?? []
   }
 
-  private async select(command: Command, owner: SenderProfile): Promise<Selection | string> {
+  private async select(command: Command, owner: SenderProfile, direct: boolean, currentModel: string): Promise<Selection | string> {
     let harness: string | undefined, model: string | undefined
     if (command.action === "profile" && command.op === "apply") {
       const saved = await this.profiles.get(owner.account.userId, command.name)
@@ -92,15 +87,15 @@ export class MattermostCommands {
     } else if (command.action === "model") model = command.modelId
     const selection: Selection = {}
     if (harness) {
-      const target = matchHarness(await this.catalog(owner), harness)
+      const target = this.catalog.findHarness(await this.catalog.harnessCatalog(owner.account), harness)
       if (!target) return "That harness is unavailable. Send `!harness` for the list."
       selection.harnessId = target.id
     }
     if (model) {
-      if (model.length > modelIdMax || !(await this.models(owner)).includes(model)) {
-        return "Model not found in your catalog. Check `!model` in a DM and use the exact ID."
-      }
-      selection.modelId = model
+      const resolved = await this.catalog.resolveModel(owner, model, currentModel)
+      if ("problem" in resolved) return direct ? resolved.problem : "Check the model ID with `!model` in a DM."
+      if (!resolved.known) return "I couldn’t load your model catalog. Try again in a moment."
+      selection.modelId = resolved.modelId
     }
     return selection
   }
@@ -146,6 +141,30 @@ export class MattermostCommands {
     return `Saved profile \`${key}\`.`
   }
 
+  /** A first switch is a prompt with opening settings; later switches only configure the bound session. */
+  switchRoute(message: AgentChatMessage, owner: SenderProfile, chat: ChatSwitch): ConversationRoute {
+    const { ref } = message
+    const receipt = `mattermost:command:${ref.installation}:${message.id}`
+    const resolve = async (currentModel: string): Promise<Selection | string | undefined> => {
+      const result = await this.catalog.switchSettings(chat, owner, currentModel)
+      // An ambiguous name can include the owner's private catalog in the refusal.
+      return typeof result === "string" && !ref.direct ? "Couldn’t switch. Check `!harness` and `!model` in a DM." : result
+    }
+    return {
+      owner, openingSettings: resolve,
+      configure: async session => {
+        if (await this.store.hasWebhookDelivery(receipt)) return null
+        if (!session || session.botId) return
+        const selection = await resolve(session.modelId)
+        if (!selection) return
+        if (!await this.store.recordWebhookDelivery(receipt, "mattermost")) return null
+        if (typeof selection === "string") return selection
+        const conversation = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
+        return this.apply(owner, session, selection, ref.installation, conversation)
+      },
+    }
+  }
+
   route(message: AgentChatMessage, owner: SenderProfile, command: Command, extraHelp: string): ConversationRoute {
     const { ref } = message
     const conversation = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
@@ -170,7 +189,10 @@ export class MattermostCommands {
         if (command.op !== "apply") return this.profilesCommand(owner, command, session)
       }
       if (action === "model" || action === "agent" || action === "profile") {
-        if (action === "agent" && !command.harnessId) return choices(owner, session, "harness", (await this.catalog(owner)).map(h => h.id))
+        if (action === "agent" && !command.harnessId) {
+          const catalog = await this.catalog.harnessCatalog(owner.account)
+          return choices(owner, session, "harness", catalog.enabled.map(h => h.id))
+        }
         if (action === "model" && (!command.modelId || command.modelId.startsWith("?"))) {
           if (!ref.direct) return session ? describe(session) : "Ask for the model list in a DM."
           const query = command.modelId?.slice(1).trim().toLowerCase() ?? ""
@@ -178,7 +200,7 @@ export class MattermostCommands {
           return choices(owner, session, "model", models)
         }
         if (!session) return undefined // openingSettings chooses before creating a session
-        const selection = await this.select(command, owner)
+        const selection = await this.select(command, owner, ref.direct, session.modelId)
         return typeof selection === "string" ? selection : this.apply(owner, session, selection, ref.installation, conversation)
       }
       if (!session) return "Start a session first. Send `!help` for commands."
@@ -199,6 +221,7 @@ export class MattermostCommands {
         return outcome === "sent" ? "Thanks for your feedback." : "Feedback unavailable."
       }
     }
-    return { owner, configure, openingSettings: () => this.select(command, owner), openingCommand: async session => describe(session) }
+    return { owner, configure, openingSettings: model => this.select(command, owner, ref.direct, model),
+      openingCommand: async session => describe(session) }
   }
 }
