@@ -11,6 +11,7 @@ import { MattermostTools } from "./tools.js"
 import { MattermostRouting } from "./routing.js"
 import { MattermostReceiver } from "./receiver.js"
 import { isSessionPicker, MattermostPickers } from "./pickers.js"
+import { postProgress } from "./progress.js"
 
 function render(ref: ConversationRef, reply: AgentChatReply) {
   const card = reply.card
@@ -50,14 +51,25 @@ export class MattermostChat extends AgentChatSurface {
       },
     }))
     this.receiver = new MattermostReceiver(settings, this.client, store, pool, async message => {
-      if (message.text) return this.handleMessage(message, {
-        route: sender => routing.route(message, sender),
-        turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
-        loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
-          ? () => this.threadContext(message) : undefined,
-        loadUploads: message.files.length ? sender => stageFiles(this.client, store, message, sender, this.abort.signal) : undefined,
-        isCurrentInstallation: async () => message.ref.installation === this.receiver.installation,
-      })
+      if (message.text) {
+        const bot = this.receiver.bot
+        const activity = bot?.installation === message.ref.installation
+          ? postProgress(this.client, message.id, bot.id, this.abort.signal) : undefined
+        try {
+          return await this.handleMessage(message, {
+            route: sender => routing.route(message, sender),
+            turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
+            progress: activity?.update,
+            onDecision: reason => { if (reason === "turn_queued") activity?.start() },
+            loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
+              ? () => this.threadContext(message) : undefined,
+            loadUploads: message.files.length ? sender => stageFiles(this.client, store, message, sender, this.abort.signal) : undefined,
+            isCurrentInstallation: async () => message.ref.installation === this.receiver.installation,
+          })
+        } finally {
+          await activity?.finish()
+        }
+      }
       await this.deliverReply(`mattermost:hint:${message.ref.installation}:${message.id}`, message.ref,
         "Send a text question, attach a file, or send `!help`.")
     }, this.pickers)

@@ -26,6 +26,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
+import { progressText, statusPriority, statusRefreshMs, threadProgress, type ThreadStatus } from "../agentchat/progress.js"
 import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceMessages, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 import { AgentChatSurface } from "../agentchat/surface.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
@@ -38,16 +39,7 @@ const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
 const agentThreadIntentMs = 15 * 60_000
-const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
-const statusUpdateMs = 1500
-const progressText: Record<WorkspaceProgress, string> = {
-  queued: "is getting ready…",
-  starting: "is opening the workspace…",
-  running: "is working…",
-  tool: "is using tools…",
-}
-const statusPriority: Record<WorkspaceProgress, number> = { queued: 0, starting: 1, running: 2, tool: 3 }
 
 export interface SlackAppCredentials {
   clientId: string
@@ -258,65 +250,11 @@ async function setSlackThreadStatus(botToken: string, channel: string, threadTs:
   await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
 }
 
-type ThreadStatus = { status: string; priority: number; updatedAt: number }
 type ThreadStatuses = Record<string, ThreadStatus & { expiresAt: number }>
 
 function activeStatuses(statuses: ThreadStatuses | null) {
   const now = Date.now()
   return Object.fromEntries(Object.entries(statuses ?? {}).filter(([, entry]) => entry.expiresAt > now))
-}
-
-function threadProgress(write: (status: ThreadStatus | undefined) => Promise<void>) {
-  let next: ThreadStatus | undefined
-  let active = false
-  let closed = false
-  let lastSent = -Infinity
-  let pending: Promise<void> | undefined
-  let clearing: Promise<void> | undefined
-  let trailing: NodeJS.Timeout | undefined
-  let refresh: NodeJS.Timeout | undefined
-  const publish = () => {
-    if (!active || closed || !next || pending || trailing) return
-    const delay = statusUpdateMs - (Date.now() - lastSent)
-    if (delay > 0) {
-      trailing = setTimeout(() => {
-        trailing = undefined
-        publish()
-      }, delay).unref()
-      return
-    }
-    const sending = next
-    lastSent = Date.now()
-    pending = write(sending).catch(() => {}).finally(() => {
-      pending = undefined
-      if (next !== sending) publish()
-    })
-  }
-  return {
-    start() {
-      if (closed || active) return
-      active = true
-      refresh = setInterval(publish, statusRefreshMs).unref()
-      publish()
-    },
-    update(phase: WorkspaceProgress, detail?: string) {
-      const status = detail ?? progressText[phase]
-      const priority = statusPriority[phase]
-      if (closed || (next?.status === status && next.priority === priority)) return
-      next = { status, priority, updatedAt: Date.now() }
-      publish()
-    },
-    finish() {
-      if (closed) return clearing
-      closed = true
-      clearTimeout(trailing)
-      clearInterval(refresh)
-      if (lastSent === -Infinity) return
-      // Serialize the clear behind any in-flight write, but skip the cooldown.
-      clearing = (pending ? pending.then(() => write(undefined)) : write(undefined)).catch(() => {})
-      return clearing
-    },
-  }
 }
 
 /**
