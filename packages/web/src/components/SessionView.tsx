@@ -436,9 +436,11 @@ export function SessionView({
       break
     }
   }
-  const sharedInChat = useChatSharing(chatSurface ?? "teams", chatSurface && !slackDestination ? session?.id : undefined)
-  const chatName = chatSurface === "mattermost" ? "Mattermost" : "Teams"
-  const chatDestination = slackDestination ?? (sharedInChat && chatSurface ? `the ${chatName} conversation` : undefined)
+  // A web session synced to a DM has no incoming Mattermost event until the owner replies there.
+  const destination = chatSurface ?? "mattermost"
+  const sharedInChat = useChatSharing(destination, !slackDestination && !shared ? session?.id : undefined)
+  const chatName = destination === "mattermost" ? "Mattermost" : "Teams"
+  const chatDestination = slackDestination ?? (sharedInChat ? `the ${chatName} conversation` : undefined)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}

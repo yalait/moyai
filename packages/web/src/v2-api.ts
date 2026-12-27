@@ -584,6 +584,8 @@ export const api = {
     req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
   chatSurfaceSharing: (surface: string, sessionId: string) =>
     req<{ shared: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sessions/${encodeURIComponent(sessionId)}`),
+  syncMattermost: (sessionId: string) =>
+    req<{ shared: true }>(`/api/integrations/mattermost/sessions/${encodeURIComponent(sessionId)}/sync`, { method: "POST" }),
   linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),

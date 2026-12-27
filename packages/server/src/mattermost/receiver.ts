@@ -6,9 +6,12 @@ import type { AgentChatMessage } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
 import { MattermostApiError, type MattermostClient, type MattermostSettings } from "./client.js"
 import { MattermostInbox } from "./inbox.js"
+import type { Bot } from "./messages.js"
+import type { MattermostPickers } from "./pickers.js"
 
 export class MattermostReceiver {
-  installation?: string
+  bot?: Bot
+  get installation() { return this.bot?.installation }
   private backoff = 1000
   private socket?: WebSocket
   private sequence = 0
@@ -22,7 +25,7 @@ export class MattermostReceiver {
 
   constructor(private readonly settings: MattermostSettings, private readonly client: MattermostClient,
     private readonly store: Store, private readonly pool: pg.Pool | undefined,
-    private readonly deliver: (message: AgentChatMessage) => Promise<void>) {}
+    private readonly deliver: (message: AgentChatMessage) => Promise<void>, private readonly pickers?: MattermostPickers) {}
 
   async run(signal: AbortSignal) {
     while (!signal.aborted) {
@@ -30,15 +33,15 @@ export class MattermostReceiver {
       try {
         // Followers also serve account linking and web turns for the same bot.
         const bot = await this.client.identify(signal)
-        this.installation = bot.installation
+        this.bot = bot
         const leader = await this.withLeadership(bot.installation, signal, async active => {
-          const inbox = new MattermostInbox(bot, this.client, this.store, active, this.deliver)
+          const inbox = new MattermostInbox(bot, this.client, this.store, active, this.deliver, this.pickers)
           await inbox.initialize()
           await this.listen(inbox, active)
         })
         if (!leader) delay = 10_000
       } catch (error) {
-        if (error instanceof MattermostApiError && [401, 403].includes(error.status)) this.installation = undefined
+        if (error instanceof MattermostApiError && [401, 403].includes(error.status)) this.bot = undefined
         if (!signal.aborted) console.warn("Mattermost receiver unavailable; reconnecting")
       }
       if (signal.aborted) break
@@ -124,7 +127,7 @@ export class MattermostReceiver {
         this.socket = ws
         this.backoff = 1000
         void sync()
-      } else if (hello && raw.event === "posted") {
+      } else if (hello && (raw.event === "posted" || raw.event === "reaction_added")) {
         if (!syncing) void inbox.receive(raw).catch(stop)
         else if (pending.length < 1000) pending.push(raw)
         else stop()

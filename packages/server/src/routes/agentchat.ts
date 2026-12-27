@@ -76,6 +76,17 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
         // Conversation bindings are looked up by owner, so another person's session is never shared.
         return { shared: await surfaces.sharesWebMessages(surface, { id: session, userId: user.id, teamId: user.teamId }) }
       })
+      const syncDirect = surface.syncDirect?.bind(surface)
+      if (syncDirect) routes.post(`/api/integrations/${id}/sessions/:session/sync`,
+        { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+          const user = getRequestUser(request, config)!
+          const { session } = request.params as { session: string }
+          const target = { id: session, userId: user.id, teamId: user.teamId }
+          if (await surfaces.sharesWebMessages(surface, target)) return { shared: true }
+          if (await surfaces.webMessage(target)) throw new WorkspaceError("This session already syncs to a chat.", 409)
+          await syncDirect(target)
+          return { shared: true }
+        })
       routes.post(`/api/integrations/${id}/link`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
         const parsed = link.safeParse(request.body)
         if (!parsed.success) throw new WorkspaceError(`Paste the private code from your ${displayName} chat with Moyai.`)

@@ -129,6 +129,9 @@ export abstract class AgentChatSurface {
    */
   isMember?(ref: ConversationRef, senderId: string): Promise<boolean>
 
+  /** Opt-in: connect an owner's personal web session to their linked direct chat. */
+  syncDirect?(session: Pick<Session, "id" | "userId" | "teamId">): Promise<void>
+
   /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
   readonly installation?: string
 
@@ -200,7 +203,7 @@ export abstract class AgentChatSurface {
 
   /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
   protected async handleMessage(message: AgentChatMessage,
-    hooks: Pick<WorkspaceContext, "route" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"> = {}) {
+    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"> = {}) {
     const { ref } = message
     if (!ref.direct && message.intent === "reply" && !message.text) return
     const ts = (message.receivedAt / 1000).toFixed(6)

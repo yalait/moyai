@@ -1,4 +1,4 @@
-import type { Session } from "@moyai/shared"
+import { canSyncToChat, type Session } from "@moyai/shared"
 import { chatCommand, ChatSessionCommands, type ChatSessions } from "../agentchat/commands.js"
 import type { AgentChatConfig, AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage } from "../agentchat/types.js"
@@ -9,8 +9,9 @@ import type { MattermostClient } from "./client.js"
 
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
+  "React with a number to choose a setting. Search your models with `!model ?part-of-name` in a DM.",
   "`!post-to <channel-id> <task>` permits one message to a channel you share with the bot.",
-  "DM: `!files` lists uploads and agent images/videos. `!file <number>` sends one.",
+  "DM: `!files` lists uploads, published documents, images and videos. `!file <number>` sends one.",
   "DM: `!bot` lists your bots, `!bot <id>` starts one.",
   "DM: `!sync <session-id>` connects your web session. `!new` stops sharing.",
   "Channel thread: `!allow @user`, `!revoke @user`, `!sleep` (mention me to resume).",
@@ -153,7 +154,7 @@ export class MattermostRouting {
     const { installation, conversation } = message.ref
     const { userId, teamId } = sender.account
     const target = await this.store.getSession(id)
-    if (!target || target.userId !== userId || target.teamId !== teamId || target.status === "archived" || target.botId) {
+    if (!target || target.userId !== userId || target.teamId !== teamId || !canSyncToChat(target)) {
       return "That session is unavailable."
     }
     if (previous?.id === id) return "Already connected to this session."

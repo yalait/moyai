@@ -35,12 +35,9 @@ export class MattermostTools {
     }
     const history = async (phrase?: string) => {
       if (!inThread || !await authorize()) throw new Error("Unavailable thread")
-      const thread = await this.client.thread(threadTs, this.signal)
-      if (thread[threadTs]?.channel_id !== channel || thread[threadTs]?.id !== threadTs) throw new Error("Invalid thread")
+      const thread = await this.client.thread(threadTs, channel, this.signal)
       const query = phrase?.toLowerCase()
-      return Object.values(thread).filter(item => item.channel_id === channel && !item.delete_at && !item.type?.startsWith("system_")
-        && (item.id === threadTs || item.root_id === threadTs) && (!query || item.message.toLowerCase().includes(query)))
-        .sort((a, b) => a.create_at - b.create_at).slice(-30)
+      return thread.filter(item => !query || item.message.toLowerCase().includes(query)).slice(-30)
         .map(item => ({ id: item.id, author: item.user_id, text: item.message.slice(0, 1200), at: item.create_at }))
     }
     const send = async (message: string) => {

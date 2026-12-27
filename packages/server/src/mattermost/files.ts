@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import { blob } from "node:stream/consumers"
-import { GeneratedImageName, MAX_UPLOADS, SharedFile, SharedMediaName, Upload, uploadError, type Session } from "@moyai/shared"
+import { ArtifactPublication, GeneratedImageName, MAX_UPLOADS, SharedFile, SharedMediaName, Upload, uploadError, type Session } from "@moyai/shared"
 import type { AgentChatMessage, AgentChatReply } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
 import { checked } from "../routes/uploads.js"
@@ -51,6 +51,12 @@ export async function sessionFiles(store: Store, session: Session, selection: st
       for (const file of Upload.array().safeParse(payload.uploads).data ?? []) {
         if (!uploadError(file)) files.push({ kind: "upload", sessionId: session.id, ...file })
       }
+    } else if (kind === "artifact_published") {
+      const artifact = ArtifactPublication.safeParse(payload).data
+      if (!artifact || seen.has(artifact.id) || uploadError(artifact)) continue
+      const { id, name, size } = artifact
+      seen.add(id)
+      files.push({ kind: "artifact", sessionId: session.id, id, name, size })
     } else if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name).data
       if (name && !seen.has(name)) {
@@ -88,7 +94,9 @@ export async function sendFile(client: MattermostClient, store: Store, channel: 
     body = await store.media.read(file.sessionId, file.id, 0, file.size - 1)
   } else {
     if (uploadError(file)) throw new Error("Invalid upload")
-    body = (await store.attachments.read(file.sessionId, file.id))?.body
+    body = file.kind === "artifact"
+      ? (await store.attachments.readImport(file.sessionId, `artifact:${ArtifactPublication.shape.id.parse(file.id)}`))?.body
+      : (await store.attachments.read(file.sessionId, file.id))?.body
   }
   if (!body) throw new Error("File unavailable")
   const bytes = await blob(body)

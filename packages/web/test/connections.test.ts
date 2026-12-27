@@ -10,11 +10,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options?: { url: string }) => { window: Window & typeof globalThis }
 }
 
-async function mountOnePassword(
-  t: TestContext,
-  initialVaults: string[],
-  change: typeof import("../src/v2-api").api.changeOnePassword,
-) {
+async function mountConnections(t: TestContext) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/settings/connections" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -38,15 +34,49 @@ async function mountOnePassword(
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
   cleanup.push(() => server.close())
   const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")
-  const load = t.mock.method(api, "onePassword", async () => ({ vaults: initialVaults }))
-  const changeOnePassword = t.mock.method(api, "changeOnePassword", change)
-  const { OnePasswordConnection } = await server.ssrLoadModule("/components/OnePasswordConnection.tsx") as typeof import("../src/components/OnePasswordConnection")
   const { createRoot } = await import("react-dom/client")
   const root = createRoot(window.document.querySelector("#root")!)
   cleanup.push(() => act(async () => {
     root.unmount()
     await new Promise(resolve => setTimeout(resolve, 0))
   }))
+  return { server, api, root, window }
+}
+
+test("Mattermost sync asks before sharing, displays a DM conflict and refreshes the composer after success", async t => {
+  const { server, api, root, window } = await mountConnections(t)
+  const { MattermostSyncDialog } = await server.ssrLoadModule("/components/ChatSurfaceAccount.tsx") as typeof import("../src/components/ChatSurfaceAccount")
+  t.mock.method(api, "chatSurfaceSharing", async () => ({ shared: false }))
+  let attempts = 0
+  t.mock.method(api, "syncMattermost", async (id: string) => {
+    assert.equal(id, "session-one")
+    if (!attempts++) throw new Error("Send !new first")
+    return { shared: true }
+  })
+  let refreshed = 0
+  window.document.addEventListener("moyai:chat-sharing-changed", () => refreshed++)
+  await act(async () => root.render(React.createElement(MattermostSyncDialog, { sessionId: "session-one", onClose() {} })))
+  const dialog = window.document.querySelector<HTMLElement>('[role="dialog"]')!
+  assert.match(dialog.textContent!, /Earlier messages stay in Moyai/)
+  assert.equal(attempts, 0)
+  const submit = [...dialog.querySelectorAll("button")].find(b => b.textContent === "Sync with Mattermost")!
+  await act(async () => submit.click())
+  assert.match(dialog.textContent!, /Send !new first/)
+  assert.equal(refreshed, 0)
+  await act(async () => submit.click())
+  assert.match(dialog.textContent!, /New messages and replies are shared/)
+  assert.equal(refreshed, 1)
+})
+
+async function mountOnePassword(
+  t: TestContext,
+  initialVaults: string[],
+  change: typeof import("../src/v2-api").api.changeOnePassword,
+) {
+  const { server, api, root, window } = await mountConnections(t)
+  const load = t.mock.method(api, "onePassword", async () => ({ vaults: initialVaults }))
+  const changeOnePassword = t.mock.method(api, "changeOnePassword", change)
+  const { OnePasswordConnection } = await server.ssrLoadModule("/components/OnePasswordConnection.tsx") as typeof import("../src/components/OnePasswordConnection")
   await act(async () => root.render(React.createElement(OnePasswordConnection)))
   assert.equal(load.mock.callCount(), 1)
 

@@ -28,12 +28,55 @@ export function useChatSharing(surface: string, sessionId: string | undefined) {
     }
     check()
     document.addEventListener("visibilitychange", check)
+    document.addEventListener("moyai:chat-sharing-changed", check)
     return () => {
       active = false
       document.removeEventListener("visibilitychange", check)
+      document.removeEventListener("moyai:chat-sharing-changed", check)
     }
   }, [surface, sessionId])
   return shared
+}
+
+export function MattermostSyncDialog({ sessionId, onClose }: { sessionId: string; onClose(): void }) {
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const [shared, setShared] = React.useState<boolean>()
+  React.useEffect(() => {
+    let active = true
+    void api.chatSurfaceSharing("mattermost", sessionId).then(result => {
+      if (active) setShared(result.shared)
+    }).catch(err => { if (active) setError(errorMessage(err)) })
+    return () => { active = false }
+  }, [sessionId])
+  async function connect() {
+    setBusy(true)
+    setError("")
+    try {
+      await api.syncMattermost(sessionId)
+      setShared(true)
+      document.dispatchEvent(new Event("moyai:chat-sharing-changed"))
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <ManagementDialog open title={shared ? "Mattermost conversation" : "Sync with Mattermost"}
+    onOpenChange={open => { if (!open && !busy) onClose() }}
+    footer={<>
+      <Button variant="ghost" onClick={onClose} disabled={busy}>{shared ? "Done" : "Cancel"}</Button>
+      {shared === false && <Button onClick={() => void connect()} disabled={busy}>
+        <MessagesSquare />{busy ? "Syncing…" : "Sync with Mattermost"}
+      </Button>}
+    </>}>
+    {shared === undefined && !error && <p role="status">Checking Mattermost access…</p>}
+    {shared === false && <p>Continue this session in your linked Mattermost DM. New messages and replies will be
+      shared there. Earlier messages stay in Moyai. Your current DM session will not be replaced.</p>}
+    {shared && <p role="status">New messages and replies are shared in Mattermost. Send <code>!new</code> in the
+      connected conversation to stop sharing.</p>}
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+  </ManagementDialog>
 }
 
 /**

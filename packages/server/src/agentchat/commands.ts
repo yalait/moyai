@@ -6,7 +6,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMessages, type WorkspaceSessions } from "../workspace/messages.js"
 import { goalCommand, matchHarness, modelIdMax, setSessionModel } from "./session-actions.js"
 import type { AgentChatConfig, AgentChatDeps } from "./surface.js"
-import type { AgentChatMessage } from "./types.js"
+import type { AgentChatMessage, AgentChatReply, ChatPicker } from "./types.js"
 
 export type ChatSessions = WorkspaceSessions & Partial<Pick<SessionOrchestrator,
   "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
@@ -31,7 +31,21 @@ export function chatCommand(text: string) {
 export interface ChatCommand { name: string; args: string }
 type Selection = Partial<Pick<Session, "harnessId" | "modelId">>
 const describe = (s: Session) => `Harness: \`${s.harnessId}\` · Model: \`${s.modelId}\` · Effort: \`${s.reasoningEffort ?? "default"}\``
-const names = (ids: string[]) => ids.slice(0, 30).map(id => `\`${id}\``).join(", ") + (ids.length > 30 ? " …" : "")
+
+function choices(owner: SenderProfile, session: Session | undefined, command: ChatPicker["command"],
+  values: string[], label: (value: string) => string = value => `\`${value}\``): AgentChatReply {
+  const lines = session ? [describe(session)] : []
+  if (!values.length) return { text: [...lines, `No ${command} choices available.`].join("\n") }
+  const shown = values.slice(0, 9)
+  lines.push(`Choose a ${command} or type \`!${command} <value>\`:`,
+    ...shown.map((value, i) => `${i + 1}. ${label(value)}`))
+  if (values.length > shown.length) {
+    lines.push(command === "model" ? "Filter with `!model ?part-of-name`." : `More: ${values.slice(9, 30).join(", ")}`)
+  }
+  return { text: lines.join("\n"), picker: {
+    command, values: shown, senderId: owner.senderId, linkId: owner.linkId, sessionId: session?.id, modelId: session?.modelId,
+  } }
+}
 
 /** Text controls run inside WorkspaceMessages' admission queue, not in the model prompt. */
 export class ChatSessionCommands {
@@ -97,7 +111,9 @@ export class ChatSessionCommands {
 
   private async effort(owner: SenderProfile, session: Session, args: string) {
     const levels = await this.deps.listEfforts?.(session.modelId, owner.account.userId, owner.account.revision).catch(() => undefined)
-    if (!args) return `${describe(session)}\n${levels?.length ? `Levels: ${names(levels)}` : "No effort levels available."}`
+    if (!args) return levels?.length
+      ? choices(owner, session, "effort", [...new Set([...levels, "default"])])
+      : `${describe(session)}\nNo effort levels available.`
     const level = levels?.find(value => value === args)
     if (!level && args !== "default") return "Unsupported level. Check `!effort` or use `!effort default`."
     await this.store.updateSession(session.id, { reasoningEffort: level ?? null })
@@ -108,7 +124,10 @@ export class ChatSessionCommands {
     const { userId } = owner.account
     if (!args || args === "list") {
       const profiles = await this.profiles.all(userId)
-      return Object.entries(profiles).map(([key, p]) => `\`${key}\`: ${p.harnessId} · ${p.modelId}`).join("\n") || "No saved profiles. Use `!profile save <name>`."
+      const keys = Object.keys(profiles)
+      return keys.length ? choices(owner, session, "profile", keys,
+        key => `\`${key}\`: ${profiles[key].harnessId} · ${profiles[key].modelId}`)
+        : "No saved profiles. Use `!profile save <name>`."
     }
     const [op, key, extra] = args.split(/\s+/)
     if (!key || extra || !profileNamePattern.test(key)) return "Use `!profile save <name>` or `!profile delete <name>`."
@@ -142,14 +161,14 @@ export class ChatSessionCommands {
         if (!profileNamePattern.test(args)) return "Use `!profile <name>`."
       }
       if (name === "model" || name === "harness" || name === "profile") {
-        if (!args && !session && name === "harness") return `Available: ${names((await this.catalog(owner)).map(h => h.id))}`
-        if (!args && !session && name === "model") return ref.direct ? `Models: ${names(await this.models(owner)) || "unavailable"}` : "Ask for the model list in a DM."
-        if (!session) return undefined // openingSettings chooses before creating a session
-        if (!args) {
-          if (name === "model" && !ref.direct) return describe(session)
-          const choices = name === "harness" ? (await this.catalog(owner)).map(h => h.id) : await this.models(owner)
-          return `${describe(session)}\nAvailable: ${names(choices) || "unavailable"}`
+        if (name === "harness" && !args) return choices(owner, session, name, (await this.catalog(owner)).map(h => h.id))
+        if (name === "model" && (!args || args.startsWith("?"))) {
+          if (!ref.direct) return session ? describe(session) : "Ask for the model list in a DM."
+          const query = args.slice(1).trim().toLowerCase()
+          const models = (await this.models(owner)).filter(id => id.toLowerCase().includes(query))
+          return choices(owner, session, name, models)
         }
+        if (!session) return undefined // openingSettings chooses before creating a session
         const selection = await this.select(command, owner)
         return typeof selection === "string" ? selection : this.apply(owner, session, selection, ref.installation, conversation)
       }

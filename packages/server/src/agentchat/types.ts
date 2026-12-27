@@ -60,14 +60,25 @@ export type AgentChatCard =
   | { kind: "notice"; text: string }
   | { kind: "link"; text: string; url: string; label: string }
 
+/** A short-lived choice, never an authorization to approve a tool call. */
+export interface ChatPicker {
+  command: "model" | "harness" | "effort" | "profile"
+  values: string[]
+  senderId: string
+  linkId: string
+  sessionId?: string
+  modelId?: string
+}
+
 export interface AgentChatReply {
   /** Plain fallback text. Always present so every surface can show something. */
   text: string
   card?: AgentChatCard
+  picker?: ChatPicker
   /** An owner-requested, session-scoped file, never a provider URL or local path. */
   upload?: { sessionId: string; name: string } & (
     | { kind: "image" }
-    | { kind: "upload" | "media"; id: string; size: number }
+    | { kind: "upload" | "media" | "artifact"; id: string; size: number }
   )
   /**
    * A layout native to the surface that produced it, such as Slack Block Kit

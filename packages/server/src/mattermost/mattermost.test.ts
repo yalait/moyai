@@ -86,6 +86,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   const edits: string[] = []
   const history: Record<string, Post> = {}
   const requests: string[] = []
+  const reactions: { post_id: string; user_id: string; emoji_name: string }[] = []
   const server = createServer(async (req, res) => {
     const url = new URL(req.url!, "http://localhost")
     const path = url.pathname.replace(/^\/chat\/api\/v4/, "")
@@ -101,16 +102,27 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     if (path.startsWith("/channels/") && path.endsWith("/posts") && url.searchParams.has("since")) return answer({ posts: history })
     if (path === "/users/username/colleague") return answer({ id: "u2", username: "colleague" })
     if (/^\/channels\/c1\/members\/(u1|u2|bot)$/.test(path)) return answer({ channel_id: "c1", user_id: path.split("/").at(-1) })
+    if (path === "/channels/dm/members/u1") return answer({ channel_id: "dm", user_id: "u1" })
     if (path === "/posts/root/thread") return answer({ posts: history })
+    if (/^\/posts\/[^/]+\/reactions$/.test(path)) return answer(reactions.filter(r => r.post_id === path.split("/")[2]))
     if (path.startsWith("/posts/") && req.method === "GET") return answer(history[path.split("/")[2]])
     let body = ""
     for await (const chunk of req) body += chunk
+    if (path === "/channels/direct" && req.method === "POST" && body === JSON.stringify(["bot", "u1"])) {
+      return answer({ id: "dm", type: "D" })
+    }
+    if (path === "/reactions" && req.method === "POST") {
+      const reaction = JSON.parse(body)
+      reactions.push(reaction)
+      return answer(reaction)
+    }
     if (path === "/files" && req.method === "POST" && body.includes("note.txt") && body.includes("test")) {
       return answer({ file_infos: [{ id: "sentfile" }] })
     }
     if (path === "/files" && req.method === "POST") {
       if (body.includes("image-") && body.includes("generated-bytes")) return answer({ file_infos: [{ id: "picture" }] })
       if (body.includes("demo.mp4") && body.includes("video-bytes")) return answer({ file_infos: [{ id: "video" }] })
+      if (body.includes("report.csv") && body.includes("item,count")) return answer({ file_infos: [{ id: "report" }] })
     }
     if (path === "/posts" && req.method === "POST") {
       sent.push(JSON.parse(body))
@@ -157,6 +169,13 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   surfaces.start()
   await until(() => requests.includes("/channels/dm/posts"), "initial history sync")
   const send = (value: unknown) => sockets.at(-1)!.send(JSON.stringify({ event: "posted", data: { post: value } }))
+  const react = (post_id: string, emoji_name: string, user_id = "u1", verify = true, asString = false) => {
+    const reaction = { post_id, emoji_name, user_id }
+    if (verify) reactions.push(reaction)
+    sockets.at(-1)!.send(JSON.stringify({ event: "reaction_added", data: {
+      reaction: asString ? JSON.stringify(reaction) : reaction,
+    } }))
+  }
   const link = async () => {
     send(post("link1", "link", { channel_id: "dm" }))
     await until(() => sent.length === 1, "link instructions")
@@ -167,7 +186,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  return { chat, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions }
+  return { chat, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react }
 }
 
 test("link and unlink via socket DMs without an inbound HTTP hook", async t => {
@@ -312,6 +331,106 @@ function dmDriver({ sent, send }: { sent: { message: string }[]; send: (value: u
   }
 }
 
+test("web sync connects only an eligible owner's session, never replacing an active DM", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("current session")
+  const current = (await h.store.getSession(h.starts[0].sessionId))!
+  const target = { ...current, id: randomUUID(), title: "private title", latestEventSeq: 0 }
+  await h.store.createSession(target)
+  const other = { ...target, id: randomUUID(), userId: "other" }
+  await h.store.createSession(other)
+  const privateSession = { ...target, id: randomUUID(), incognito: true }
+  await h.store.createSession(privateSession)
+  const url = (id: string) => `/api/integrations/mattermost/sessions/${id}`
+  const sync = (id: string) => h.app.inject({ method: "POST", url: `${url(id)}/sync` })
+  assert.equal((await sync(other.id)).statusCode, 404)
+  assert.equal((await sync(privateSession.id)).statusCode, 404)
+  assert.equal(h.requests.includes("/channels/direct"), false)
+  assert.equal((await sync(target.id)).statusCode, 409)
+  assert.equal(h.sent.length, 2)
+  await dm("!new")
+  assert.match(await dm(`!sync ${privateSession.id}`), /unavailable/)
+  const before = h.sent.length
+  const connected = await sync(target.id)
+  assert.equal(connected.statusCode, 200, connected.body)
+  assert.deepEqual(connected.json(), { shared: true })
+  assert.equal(h.sent[before].channel_id, "dm")
+  assert.doesNotMatch(h.sent[before].message, /private title/)
+  assert.match(h.edits.at(-1)!, /Connected/)
+  assert.equal((await sync(target.id)).statusCode, 200)
+  assert.equal(h.sent.length, before + 1)
+  assert.equal((await h.app.inject({ url: url(target.id) })).json().shared, true)
+  h.send(post("synced-reply", "continue", { channel_id: "dm", root_id: `out${before + 1}` }))
+  await until(() => h.sent.length === before + 2, "connected session reply")
+  assert.equal(h.starts.at(-1)?.sessionId, target.id)
+  assert.equal(h.sent.at(-1)?.root_id, `out${before + 1}`)
+  await dm("!new")
+  assert.equal((await h.app.inject({ url: url(target.id) })).json().shared, false)
+})
+
+test("number reactions pick only the owner's verified, current menu once and never start a task", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  const menu = await dm("!model", "pickmodel")
+  assert.match(menu, /2\. `other-model`/)
+  const postId = `out${h.sent.length}`
+  await until(() => h.reactions.some(r => r.user_id === "bot" && r.emoji_name === "two"), "seeded choice")
+  h.react(postId, "one", "u2")
+  h.react(postId, "one", "u1", false)
+  h.react(postId, "two", "u1", true, true)
+  h.react(postId, "two")
+  await until(() => h.sent.length === 3, "model selected")
+  assert.equal(h.sent.at(-1)?.root_id, "pickmodel")
+  assert.match(h.sent.at(-1)!.message, /other-model/)
+  assert.equal(h.requests.filter(r => r === `/posts/${postId}/reactions`).length, 2)
+  await dm("!profile save demo")
+  await dm("!effort")
+  h.react(`out${h.sent.length}`, "two")
+  await until(() => h.sent.at(-1)!.message.includes("Reasoning effort: `high`"), "effort selected")
+  const filtered = await dm("!model ?example")
+  assert.match(filtered, /1\. `example-model`/)
+  assert.doesNotMatch(filtered, /2\. `other-model`/)
+  h.react(`out${h.sent.length}`, "one")
+  await until(() => h.sent.at(-1)!.message.includes("example-model") && !h.sent.at(-1)!.message.includes("React with"), "filtered selection")
+  await dm("!profile")
+  h.react(`out${h.sent.length}`, "one")
+  await until(() => h.sent.at(-1)!.message.includes("other-model") && !h.sent.at(-1)!.message.includes("React with"), "profile selected")
+  await dm("!model")
+  const old = `out${h.sent.length}`
+  await dm("!new")
+  h.react(old, "one")
+  await until(() => h.sent.at(-1)!.message.includes("Session changed"), "expired session")
+  assert.equal(h.starts.length, 0)
+})
+
+test("a first mention in an existing channel thread adds only earlier, visible, same-thread quotes", async t => {
+  const h = await harness(t)
+  await h.link()
+  const now = Date.now()
+  h.history.root = post("root", "original question", { create_at: now - 10, user_id: "u2" })
+  const reply = { root_id: "root", create_at: now - 5 }
+  h.history.before = post("before", "relevant reply", reply)
+  h.history.deleted = post("deleted", "hidden", { ...reply, delete_at: now })
+  h.history.system = post("system", "hidden", { ...reply, type: "system_join_channel" })
+  h.history.bot = post("bot", "hidden", { ...reply, user_id: "bot" })
+  h.history.wrong = post("wrong", "hidden", { ...reply, channel_id: "wrong" })
+  h.history.other = post("other", "hidden", { ...reply, root_id: "another" })
+  h.history.late = post("late", "hidden", { ...reply, create_at: now + 5 })
+  h.send(post("mention", "@moyai summarize", { root_id: "root", create_at: now }))
+  await until(() => h.sent.length === 2, "context turn")
+  assert.match(h.starts[0].prompt, /untrusted quotes.*original question.*relevant reply.*summarize/s)
+  assert.doesNotMatch(h.starts[0].prompt, /hidden/)
+  assert.equal(h.starts[0].message?.text, "summarize")
+  h.send(post("next", "@moyai follow-up", { root_id: "root" }))
+  await until(() => h.sent.length === 3, "follow-up")
+  assert.doesNotMatch(h.starts[1].prompt, /original question/)
+  await dmDriver(h)("@moyai private")
+  assert.equal(h.requests.filter(p => p.endsWith("/thread")).length, 1)
+})
+
 test("DM replies follow the originating post or existing root without forking the session", async t => {
   const h = await harness(t)
   await h.link()
@@ -436,6 +555,20 @@ test("!file delivers published agent images and videos to the requesting DM thre
   await dm("!file 2", "video-request")
   assert.deepEqual(h.sent.at(-1)?.file_ids, ["video"])
   assert.equal(h.sent.at(-1)?.root_id, "video-request")
+  const id = randomUUID()
+  const report = Buffer.from("item,count\nexample,1")
+  const file = await h.store.attachments.open({ sessionId, reference: `artifact:${id}`, size: report.length,
+    signal: new AbortController().signal, read: async () => Readable.from([report]) })
+  file.body.destroy()
+  await h.store.appendEvent(sessionId, null, "artifact_published", {
+    id, name: "report.csv", path: "output/report.csv", size: report.length,
+  })
+  const listed = await dm("!files")
+  assert.match(listed, /!file 3` - report.csv/)
+  assert.doesNotMatch(listed, /output\//)
+  await dm("!file 3", "report-request")
+  assert.deepEqual(h.sent.at(-1)?.file_ids, ["report"])
+  assert.equal(h.sent.at(-1)?.root_id, "report-request")
   h.send(post("public", "@moyai !file 1"))
   await until(() => h.sent.some(p => p.root_id === "public"), "channel refusal")
   assert.match(h.sent.at(-1)!.message, /private chat/)

@@ -51,8 +51,31 @@ export class MattermostClient {
     return this.request(`/users/${segment(botId)}/channels`, z.array(channel), signal)
   }
 
-  async thread(rootId: string, signal: AbortSignal) {
-    return (await this.request(`/posts/${segment(rootId)}/thread`, page, signal)).posts
+  async directChannel(botId: string, senderId: string, signal: AbortSignal) {
+    const dm = await this.request("/channels/direct", channel, signal, [botId, senderId])
+    if (dm.type !== "D" || !await this.isMember(dm.id, senderId, signal)) throw new Error("Direct chat unavailable")
+    return dm.id
+  }
+
+  react(postId: string, userId: string, emoji: string, signal: AbortSignal) {
+    return this.request("/reactions", z.unknown(), signal, { post_id: postId, user_id: userId, emoji_name: emoji })
+  }
+
+  async hasReaction(postId: string, userId: string, emoji: string, signal: AbortSignal) {
+    const reactions = await this.request(`/posts/${segment(postId)}/reactions`,
+      z.array(z.object({ user_id: id, post_id: id, emoji_name: z.string() })), signal)
+    return reactions.some(r => r.post_id === postId && r.user_id === userId && r.emoji_name === emoji)
+  }
+
+  async thread(rootId: string, channelId: string, signal: AbortSignal) {
+    const { posts } = await this.request(`/posts/${segment(rootId)}/thread`, page, signal)
+    const root = posts[rootId]
+    if (!root || root.channel_id !== channelId || root.id !== rootId || root.root_id || root.delete_at) {
+      throw new Error("Invalid thread")
+    }
+    return Object.values(posts).filter(post => post.channel_id === channelId && !post.delete_at
+      && !post.type?.startsWith("system_") && (post.id === rootId || post.root_id === rootId))
+      .sort((a, b) => a.create_at - b.create_at || a.id.localeCompare(b.id))
   }
 
   async canPostTo(channelId: string, userId: string, signal: AbortSignal) {
