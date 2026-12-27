@@ -14,6 +14,7 @@ import { TeamsLogo } from "./TeamsSetup"
 import "./settings.css"
 
 const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
+const Mattermost = React.lazy(() => import("./Mattermost"))
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
 type OAuthReturn = { result: string | null; error: string | null }
@@ -81,11 +82,10 @@ function ProviderConnection({ provider, workspace, allowToolChoice, onBack, gith
         ? <MicrosoftTeams />
         : <><PanelHeader title={name} /><ChatSurfaceAccess surface="teams" name={name}
             allowToolChoice={allowToolChoice} setup={() => <p className="management-muted">Ask an admin to connect Microsoft Teams.</p>} /></>)}
-      {provider === "mattermost" && !workspace && <>
-        <PanelHeader title={name} />
-        <ChatSurfaceAccess surface="mattermost" name={name} allowToolChoice={allowToolChoice}
-          setup={() => <p className="management-muted">Ask an admin to connect Mattermost, then send Moyai a direct message with <code>link</code>.</p>} />
-      </>}
+      {provider === "mattermost" && (workspace
+        ? <Mattermost />
+        : <><PanelHeader title={name} /><ChatSurfaceAccess surface="mattermost" name={name} allowToolChoice={allowToolChoice}
+            setup={() => <p className="management-muted">Ask an admin to connect Mattermost, then send Moyai a direct message with <code>link</code>.</p>} /></>)}
       {provider === "onepassword" && <OnePasswordConnection />}
     </React.Suspense>
   </div>
@@ -117,6 +117,11 @@ const loadTeamsAccount = async () => {
     if (error instanceof ApiError && error.status === 404) return false
     throw error
   }
+}
+const loadMattermostWorkspace = async () => {
+  const { state } = await api.mattermostStatus()
+  if (state === "unavailable") throw new Error("Mattermost is unavailable.")
+  return state === "running" || state === "standby"
 }
 const loadMattermostAccount = async () => {
   try {
@@ -154,9 +159,9 @@ function ConnectionList({ workspace = false, visible = showAll, allowOnePassword
   const gitlab = useConnectionStatus(status("gitlab", loadGitLab, loadGitLabAccount))
   const slack = useConnectionStatus(status("slack", loadSlackWorkspace, loadSlackAccount))
   const teams = useConnectionStatus(status("microsoft-teams", loadTeamsWorkspace, loadTeamsAccount))
-  const showMattermost = !workspace && visible("mattermost")
-  const mattermost = useLoad(showMattermost ? loadMattermostAccount : skipMattermost)
-  const available = showMattermost && (typeof mattermost.data === "boolean" || !!mattermost.error)
+  const showMattermost = visible("mattermost")
+  const mattermost = useLoad(!showMattermost ? skipMattermost : workspace ? loadMattermostWorkspace : loadMattermostAccount)
+  const available = showMattermost && (workspace || typeof mattermost.data === "boolean" || !!mattermost.error)
   const { data: onePassword, error: onePasswordError } = useLoad(allowOnePassword ? api.onePassword : skipOnePassword)
   const vaultCount = onePassword?.vaults.length
   const title = workspace ? "Workspace apps" : "Your accounts"

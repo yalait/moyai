@@ -18,6 +18,7 @@ export type Permission =
   | "sso.manage"
   | "gateway.manage"
   | "slack.manage"
+  | "mattermost.manage"
   | "github.manage"
   | "cloud.manage"
 
@@ -59,6 +60,7 @@ export const PERMISSIONS: readonly PermissionDefinition[] = [
   { id: "defaults.manage", label: "Set session defaults", group: "workspace", baseline: false },
   { id: "gateway.manage", label: "Configure the AI Gateway", group: "integrations", baseline: false },
   { id: "slack.manage", label: "Connect the Slack workspace", group: "integrations", baseline: false },
+  { id: "mattermost.manage", label: "Connect the Mattermost workspace", group: "integrations", baseline: false },
   { id: "github.manage", label: "Configure GitHub", group: "integrations", baseline: false },
   { id: "cloud.manage", label: "Configure cloud access", group: "integrations", baseline: false },
 ]

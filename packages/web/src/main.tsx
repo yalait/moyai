@@ -63,6 +63,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   const apps = new Set<ConnectionProvider>()
   if (permissions?.includes("github.manage")) apps.add("github")
   if (permissions?.includes("slack.manage")) apps.add("slack")
+  if (permissions?.includes("mattermost.manage")) apps.add("mattermost")
   return apps
 }
 

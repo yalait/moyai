@@ -60,6 +60,7 @@ import type {
   SlackSyncRequest,
   SlackThreadPage,
   SlackStatus,
+  MattermostStatus,
   TeamsStatus,
   TeamsSetupView,
   AuthOptions,
@@ -529,6 +530,12 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
+  mattermostStatus: () => req<MattermostStatus>("/api/admin/integrations/mattermost"),
+  testMattermost: () => req<MattermostStatus>("/api/admin/integrations/mattermost/test", { method: "POST" }),
+  saveMattermost: (revision: string | null, credentials?: { baseUrl: string; botToken: string }) =>
+    req<MattermostStatus>("/api/admin/integrations/mattermost", {
+      method: credentials ? "PUT" : "DELETE", body: JSON.stringify({ revision, ...credentials }),
+    }),
   teamsStatus: () => req<TeamsStatus>("/api/admin/integrations/teams"),
   /** Saves verified bot credentials, or disconnects without them. */
   saveTeams: (revision: string | null, credentials?: { clientId: string; tenantId: string; clientSecret: string }) =>
