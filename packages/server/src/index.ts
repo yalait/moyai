@@ -411,7 +411,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (mattermost) chats.register(mattermost)
   registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
     slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
-    mattermost?.tools)
+    chats)
   // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
   const teams = config.databaseUrl
     ? new TeamsChat(config.teams, store, config, orchestrator, chatDeps)

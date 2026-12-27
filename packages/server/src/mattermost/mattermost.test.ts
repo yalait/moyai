@@ -53,7 +53,7 @@ function post(id: string, message: string, extra: Partial<Post> = {}): Post {
   return { id, message, channel_id: "c1", user_id: "u1", create_at: Date.now(), ...extra }
 }
 
-async function harness(t: TestContext, pool?: pg.Pool) {
+async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model", "other-model", config.defaultModel]) {
   const store = new MemoryStore()
   const orchestrator = new SessionOrchestrator(config, store, createSandboxProvider(config),
     createCheckpointStorage(config), new LiteLLMGateway(config))
@@ -151,7 +151,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   assert.ok(address && typeof address !== "string")
   const settings = { baseUrl: `http://127.0.0.1:${address.port}/chat`, botToken: "test-bot" }
   const chat = new MattermostChat(settings, store, config, sessions, {
-    listModels: async () => [{ id: "example-model" }, { id: "other-model" }],
+    listModels: async () => models.map(id => ({ id })),
     listEfforts: async () => ["low", "high"],
   }, pool)
   const surfaces = new AgentChatRegistry()
@@ -186,7 +186,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  return { chat, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react }
+  return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react }
 }
 
 test("link and unlink via socket DMs without an inbound HTTP hook", async t => {
@@ -476,6 +476,22 @@ test("DM replies follow the originating post or existing root without forking th
   await fromWeb("first")
 })
 
+test("session controls use the same grammar as Slack and leave agent prompts alone", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  assert.match(await dm("!commands"), /!harness/)
+  assert.match(await dm("/agent `codex` `example-model`"), /codex.*example-model/)
+  assert.match(await dm("!profile save Work"), /Saved/)
+  assert.match(await dm("!profiles"), /`work`/)
+  assert.match(await dm("!profile rm WORK"), /deleted/)
+  assert.match(await dm("!model one two"), /!harness/)
+  assert.equal(h.starts.length, 0)
+  const prompts = ["/review", "/pin the dependency versions", "!goal fix the tests", "!ship it"]
+  for (const prompt of prompts) await dm(prompt)
+  assert.deepEqual(h.starts.map(turn => turn.message?.text), prompts)
+})
+
 test("DM commands set the first harness and model without running a task; preferences, new and sync stay local", async t => {
   const h = await harness(t)
   await h.link()
@@ -484,7 +500,7 @@ test("DM commands set the first harness and model without running a task; prefer
   assert.match(await dm("!harness bogus example-model"), /unavailable/)
   assert.match(await dm("!agent codex example-model"), /codex.*example-model/)
   assert.match(await dm("!profile save work"), /Saved/)
-  assert.match(await dm("!model nonexistent"), /not found/)
+  assert.match(await dm("!model nonexistent"), /couldn’t find model/)
   assert.match(await dm("/model other-model"), /other-model/)
   assert.match(await dm("!effort high"), /high/)
   assert.match(await dm("!model"), /codex.*other-model.*high/)
@@ -576,6 +592,56 @@ test("!file delivers published agent images and videos to the requesting DM thre
   assert.equal(h.starts.length, 1)
 })
 
+test("a removed model blocks a turn until the owner selects an available one", async t => {
+  const models = ["provider/old", "provider/current"]
+  const h = await harness(t, undefined, models)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("!model old")
+  models.shift()
+  assert.match(await dm("first task"), /didn’t start.*!model/)
+  assert.equal(h.starts.length, 0)
+  assert.match(await dm("!model current"), /provider\/current/)
+  await dm("retry")
+  assert.equal(h.starts.length, 1)
+  models.length = 0
+  await dm("catalog unavailable")
+  assert.equal(h.starts.length, 2)
+})
+
+test("plain switches use Slack's model matching and only the first switch starts a turn", async t => {
+  const h = await harness(t, undefined, ["vendor/claude-haiku-4-5", "vendor/claude-haiku-3", "vendor/gpt-5",
+    "other/gpt-5", "vendor/gpt-4"])
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("use codex with haiku")
+  const first = h.starts[0].sessionId
+  const opened = await h.store.getSession(first)
+  assert.equal(opened?.harnessId, "codex")
+  assert.equal(opened?.modelId, "vendor/claude-haiku-4-5")
+  assert.match(await dm("!model gpt-5"), /vendor\/gpt-5/)
+  assert.match(await dm("change my model to gpt"), /Several models match/)
+  assert.equal((await h.store.getSession(first))?.modelId, "vendor/gpt-5")
+  assert.match(await dm("switch the model to haiku", "switch1"), /vendor\/claude-haiku-4-5/)
+  assert.match(await dm("Please switch the harness to Claude Code with model gpt-5."), /linked session.*claude-code.*vendor\/gpt-5/)
+  h.send(post("switch1", "switch the model to haiku", { channel_id: "dm" }))
+  await dm("switch to the bugfix branch")
+  await dm("switch to gpt")
+  assert.deepEqual(h.starts.map(turn => turn.message?.text), ["use codex with haiku", "switch to the bugfix branch", "switch to gpt"])
+  assert.notEqual(h.starts[1].sessionId, first)
+  assert.equal((await h.store.getSession(h.starts[1].sessionId))?.modelId, "vendor/gpt-5")
+})
+
+test("a public switch refusal never exposes private model suggestions", async t => {
+  const h = await harness(t, undefined, ["private/gpt-5", "private/gpt-4"])
+  await h.link()
+  h.send(post("root", "@moyai change my model to gpt"))
+  await until(() => h.sent.length === 2, "switch refused")
+  assert.match(h.sent[1].message, /in a DM/)
+  assert.doesNotMatch(h.sent[1].message, /private|gpt-/)
+  assert.equal(h.starts.length, 0)
+})
+
 test("switching an existing session rebinds the DM; typing goes over the original socket", async t => {
   const h = await harness(t)
   await h.link()
@@ -613,7 +679,9 @@ test("sleep, explicit steering and revocation stay inside one authorized thread"
   h.send(post("ignored", "not a turn", { root_id: "root" }))
   assert.match(await ask("resume", "@moyai continue"), /answer 2/)
   assert.match(await ask("allow", "!allow @colleague"), /can now steer/)
+  h.send(post("notowner", "switch my model to other-model", { user_id: "u2", root_id: "root" }))
   assert.match(await ask("steer", "please refine", "u2"), /answer 3/)
+  assert.notEqual((await h.store.getSession(h.starts[0].sessionId))?.modelId, "other-model")
   assert.equal(h.starts[2].sessionId, h.starts[0].sessionId)
   assert.equal(h.starts[2].initiator?.userId, "other")
   assert.equal(h.starts[2].interactive, false)
@@ -670,6 +738,10 @@ test("agent tools only expose the caller's thread, recheck permissions and refus
   await until(() => h.sent.length === 2, "thread started")
   const session = (await h.store.getSession(h.starts[0].sessionId))!
   const source = h.starts[0].message!.source
+  const run = { id: "turn", initiatorSource: "mattermost" } as const
+  assert.ok(h.surfaces.turnTools(session, run, source))
+  assert.equal(h.surfaces.turnTools(session, { ...run, initiatorSource: "slack" }, source), undefined)
+  assert.equal(h.surfaces.turnTools(session, run, { ...source, kind: "slack" }), undefined)
   const tools = h.chat.tools
   assert.equal(tools.forTurn(session, "turn", { ...source, ownerId: "x" }), undefined)
   const turn = tools.forTurn(session, "turn", { ...source, mattermostTarget: "c1" })!

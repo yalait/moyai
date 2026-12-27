@@ -56,25 +56,16 @@ export interface AgentChatMessage {
 /** Platform-neutral rich content. Each surface renders it natively (Block Kit, Adaptive Cards). */
 export type AgentChatCard =
   | { kind: "signIn"; text: string; url: string; label: string; nonce: string }
-  | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string }
+  | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string
+      /** Recheck this binding before applying an interactive session choice. */
+      scope?: { senderId: string; linkId: string; sessionId?: string; modelId?: string } }
   | { kind: "notice"; text: string }
   | { kind: "link"; text: string; url: string; label: string }
-
-/** A short-lived choice, never an authorization to approve a tool call. */
-export interface ChatPicker {
-  command: "model" | "harness" | "effort" | "profile"
-  values: string[]
-  senderId: string
-  linkId: string
-  sessionId?: string
-  modelId?: string
-}
 
 export interface AgentChatReply {
   /** Plain fallback text. Always present so every surface can show something. */
   text: string
   card?: AgentChatCard
-  picker?: ChatPicker
   /** An owner-requested, session-scoped file, never a provider URL or local path. */
   upload?: { sessionId: string; name: string } & (
     | { kind: "image" }

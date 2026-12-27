@@ -1,5 +1,5 @@
 import { z } from "zod"
-import type { AgentChatMessage, ChatPicker, ConversationRef } from "../agentchat/types.js"
+import type { AgentChatCard, AgentChatMessage, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import type { MattermostClient } from "./client.js"
 import { id, type Bot } from "./messages.js"
 
@@ -7,6 +7,25 @@ const numbers = ["one", "two", "three", "four", "five", "six", "seven", "eight",
 const added = z.object({ event: z.literal("reaction_added"), data: z.object({ reaction: z.unknown() }),
   broadcast: z.object({ channel_id: z.string().optional() }).optional() })
 const reaction = z.object({ post_id: id, user_id: id, emoji_name: z.string() })
+type PickerCard = Extract<AgentChatCard, { kind: "picker" }>
+export type Setting = "model" | "harness" | "profile" | "effort"
+type ChatPicker = PickerCard & { scope: NonNullable<PickerCard["scope"]>; action: Setting }
+
+export function isSessionPicker(card?: AgentChatCard): card is ChatPicker {
+  return card?.kind === "picker" && !!card.scope &&
+    (card.action === "model" || card.action === "harness" || card.action === "profile" || card.action === "effort")
+}
+
+export function pickerReply(scope: ChatPicker["scope"], action: Setting, title: string,
+  values: string[], label: (value: string) => string): AgentChatReply {
+  const options = values.slice(0, numbers.length).map(id => ({ id, label: label(id) }))
+  const lines = [title, ...options.map((option, i) => `${i + 1}. ${option.label}`)]
+  if (values.length > options.length) {
+    lines.push(action === "model" ? "Filter with `!model ?part-of-name`." : `More: ${values.slice(options.length, 30).join(", ")}`)
+  }
+  return { text: lines.join("\n"), card: { kind: "picker", action, title, options, scope } }
+}
+
 type Menu = { ref: ConversationRef; picker: ChatPicker; expires: number }
 
 /** Only the live receiver accepts choices. After failover the user can request a fresh menu. */
@@ -19,7 +38,7 @@ export class MattermostPickers {
   open(postId: string, ref: ConversationRef, picker: ChatPicker, bot: Bot, signal: AbortSignal) {
     const now = Date.now()
     for (const [id, old] of this.menus) {
-      if (old.expires <= now || (old.picker.senderId === picker.senderId && old.picker.command === picker.command
+      if (old.expires <= now || (old.picker.scope.senderId === picker.scope.senderId && old.picker.action === picker.action
         && old.ref.conversation === ref.conversation && old.ref.thread === ref.thread)) this.menus.delete(id)
     }
     if (this.menus.size >= 512) this.menus.delete(this.menus.keys().next().value!)
@@ -30,7 +49,7 @@ export class MattermostPickers {
   }
 
   private async seed(postId: string, menu: Menu, botId: string, signal: AbortSignal) {
-    for (const name of numbers.slice(0, menu.picker.values.length)) {
+    for (const name of numbers.slice(0, menu.picker.options.length)) {
       if (signal.aborted || this.menus.get(postId) !== menu) return
       await this.client.react(postId, botId, name, signal)
     }
@@ -48,8 +67,8 @@ export class MattermostPickers {
     const menu = this.menus.get(item.post_id)
     if (!menu || menu.expires <= Date.now() || menu.ref.installation !== bot.installation) return
     const { ref, picker } = menu
-    if (picker.senderId !== item.user_id || (event.broadcast?.channel_id && event.broadcast.channel_id !== ref.conversation)) return
-    const value = picker.values[numbers.indexOf(item.emoji_name)]
+    if (picker.scope.senderId !== item.user_id || (event.broadcast?.channel_id && event.broadcast.channel_id !== ref.conversation)) return
+    const value = picker.options[numbers.indexOf(item.emoji_name)]?.id
     if (!value || /[\r\n]/.test(value)) return
     return { channel: ref.conversation, run: async () => {
       if (this.menus.get(item.post_id) !== menu || menu.expires <= Date.now()) return
@@ -57,8 +76,8 @@ export class MattermostPickers {
       if (!await this.client.hasReaction(item.post_id, item.user_id, item.emoji_name, signal)) return
       if (signal.aborted || this.menus.get(item.post_id) !== menu || menu.expires <= Date.now()) return
       this.menus.delete(item.post_id)
-      await this.choose({ id: `picker-${item.post_id}`, sender: { id: picker.senderId }, ref, receivedAt: Date.now(),
-        text: `!${picker.command} ${value}`, files: [], mentioned: !ref.direct, intent: ref.direct ? "dm" : "mention" }, picker)
+      await this.choose({ id: `picker-${item.post_id}`, sender: { id: picker.scope.senderId }, ref, receivedAt: Date.now(),
+        text: `!${picker.action} ${value}`, files: [], mentioned: !ref.direct, intent: ref.direct ? "dm" : "mention" }, picker)
     } }
   }
 }

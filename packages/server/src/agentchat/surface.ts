@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { ATTACHMENT_PROMPT, hasVisibleText, type PlatformToolCatalog, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
@@ -20,7 +21,7 @@ import type { AgentChatDefinition } from "./definition.js"
 export { defineChatSurface, type AgentChatDefinition, type ReplyContext } from "./definition.js"
 
 export type AgentChatConfig = Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig
-export type ModelCatalog = (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) =>
+export type ModelCatalog = (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean; fallback?: boolean }) =>
   Promise<readonly { id: string }[]>
 
 export interface AgentChatDeps {
@@ -65,6 +66,13 @@ const turnNotices: Partial<Record<Exclude<TurnNotice, object>, string>> = {
  */
 export abstract class AgentChatSurface {
   readonly messages: WorkspaceMessages
+  /** Optional tools scoped to a turn initiated on this surface. */
+  readonly tools?: {
+    forTurn(session: Session, runId: string, source: Record<string, string>): {
+      catalog(base: PlatformToolCatalog): PlatformToolCatalog
+      register(registerTool: McpServer["registerTool"]): void
+    } | undefined
+  }
   protected readonly box: SecretBox
   protected readonly abort = new AbortController()
   protected readonly publicUrl: string
@@ -203,7 +211,7 @@ export abstract class AgentChatSurface {
 
   /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
   protected async handleMessage(message: AgentChatMessage,
-    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"> = {}) {
+    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads" | "turnProblem"> = {}) {
     const { ref } = message
     if (!ref.direct && message.intent === "reply" && !message.text) return
     const ts = (message.receivedAt / 1000).toFixed(6)

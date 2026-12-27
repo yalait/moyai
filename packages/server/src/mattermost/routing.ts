@@ -1,9 +1,11 @@
 import { canSyncToChat, type Session } from "@moyai/shared"
-import { chatCommand, ChatSessionCommands, type ChatSessions } from "../agentchat/commands.js"
+import type { ChatSessions } from "../agentchat/commands.js"
+import { chatSwitch, SessionCatalog } from "../agentchat/session-catalog.js"
 import type { AgentChatConfig, AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
 import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
+import { MattermostCommands, parseMattermostCommand } from "./commands.js"
 import { sessionFiles } from "./files.js"
 import type { MattermostClient } from "./client.js"
 
@@ -18,18 +20,20 @@ const help = [
 ].join("\n")
 
 export class MattermostRouting {
-  private readonly commands: ChatSessionCommands
+  readonly catalog: SessionCatalog
+  private readonly commands: MattermostCommands
   private readonly box: SecretBox
   constructor(private readonly store: Store, config: AgentChatConfig, sessions: ChatSessions,
     private readonly messages: WorkspaceMessages, deps: AgentChatDeps, private readonly client: MattermostClient,
     private readonly signal: AbortSignal) {
-    this.commands = new ChatSessionCommands(store, config, sessions, messages, deps)
+    this.catalog = new SessionCatalog(store, sessions, deps.listModels, config)
+    this.commands = new MattermostCommands(store, config, sessions, messages, deps, this.catalog)
     this.box = new SecretBox(config.sessionSecret)
   }
 
   async route(message: AgentChatMessage, sender: SenderProfile): Promise<ConversationRoute | string | undefined> {
     const { ref, text } = message
-    const command = message.mentioned && /^sleep$/i.test(text) ? { name: "sleep", args: "" } : chatCommand(text)
+    const command = parseMattermostCommand(text, message.mentioned)
     const { installation, conversation: channel, thread } = ref
     const conversation = thread ? `${channel}:${thread}` : channel
     const key = `mattermost:thread-access:${installation}:${conversation}`
@@ -37,7 +41,7 @@ export class MattermostRouting {
     const access = thread && await read()
     if (access && access.owner !== sender.senderId && access.members[sender.senderId] === sender.linkId) {
       // Delegation is for prompts only, never for settings, files or approval actions.
-      if (command || access.asleep || message.files.length) return
+      if (command || access.asleep || message.files.length || this.catalog.isChatCommand(text)) return
       const owner = await this.messages.profile(installation, access.owner)
       if (!owner || owner.linkId !== access.link || owner.account.teamId !== sender.account.teamId) return
       const allowed = async () => {
@@ -60,14 +64,17 @@ export class MattermostRouting {
       })
     }
     if (!command) {
-      if (!ref.direct) return { owner: sender }
-      return { owner: sender, configure: async session => {
+      const chat = !message.files.length && chatSwitch(text)
+      const route: ConversationRoute = chat ? this.commands.switchRoute(message, sender, chat) : { owner: sender }
+      if (!ref.direct) return route
+      return { ...route, configure: async session => {
         if (session?.botId && !await this.ownedBot(sender, session.botId)) {
           return "This bot is unavailable. Send `!new` to disconnect it."
         }
+        return route.configure?.(session)
       } }
     }
-    if (command.name === "post-to") {
+    if (command.action === "post-to") {
       const destination = /^([a-z0-9]{26})\s+\S/i.exec(command.args)?.[1]
       if (!destination) return "Use `!post-to <channel-id> <task>`."
       if (!(ref.direct ? sender.allowTools : sender.allowChannelTools)) return "Enable tools for this conversation in Moyai first."
@@ -78,24 +85,24 @@ export class MattermostRouting {
     if (message.intent === "reply" && !await this.messages.conversationSession(installation, sender.senderId, sender.account.userId, conversation)) return
     // Side effects may not repeat on REST catch-up, even after !new has removed the binding.
     if (!await this.store.recordWebhookDelivery(`mattermost:command:${installation}:${message.id}`, "mattermost")) return
-    if (command.name === "bot") {
+    if (command.action === "bot") {
       if (!ref.direct) return "Use your personal bots in a DM."
       return this.botRoute(sender, command.args)
     }
-    if (command.name === "files" || command.name === "file") {
+    if (command.action === "file") {
       if (!ref.direct) return "Retrieve files in a private chat."
       return { owner: sender, configure: async session => session
         ? sessionFiles(this.store, session, command.args) : "No session connected." }
     }
-    if (command.name === "sync") {
+    if (command.action === "sync") {
       if (!ref.direct) return "Only sync a session in a DM."
       return { owner: sender, configure: session => this.sync(message, sender, command.args, session) }
     }
-    if (["allow", "revoke", "sleep"].includes(command.name)) {
+    if (command.action === "access") {
       if (!thread) return "Use this command in a channel thread."
       return { owner: sender, configure: async session => {
         if (!session || !await this.client.isMember(channel, sender.senderId, this.signal)) return "Start your own session in this thread first."
-        const { name, args } = command
+        const { op: name, args } = command
         const username = /^@([\w.-]{1,64})$/.exec(args)?.[1]
         const id = username && await this.client.userByName(username, this.signal).catch(() => undefined)
         if (name !== "sleep" && (!id || id === sender.senderId)) return `Use \`!${name} @teammate\`.`

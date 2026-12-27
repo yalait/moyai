@@ -10,18 +10,18 @@ import { sendFile, stageFiles } from "./files.js"
 import { MattermostTools } from "./tools.js"
 import { MattermostRouting } from "./routing.js"
 import { MattermostReceiver } from "./receiver.js"
-import { MattermostPickers } from "./pickers.js"
+import { isSessionPicker, MattermostPickers } from "./pickers.js"
 
 function render(ref: ConversationRef, reply: AgentChatReply) {
   const card = reply.card
   if (card?.kind === "signIn" && !ref.direct) return "Send me `link` in a direct message to connect your Moyai account."
   if (card?.kind === "link" || card?.kind === "signIn") return `${card.text}\n\n[${card.label}](${card.url})`
-  if (reply.picker) return `${reply.text}\nReact with a matching number within 5 minutes. Only your first choice applies.`
+  if (isSessionPicker(card)) return `${reply.text}\nReact with a matching number within 5 minutes. Only your first choice applies.`
   return reply.text
 }
 
 export class MattermostChat extends AgentChatSurface {
-  readonly tools: MattermostTools
+  override readonly tools: MattermostTools
   private readonly client: MattermostClient
   private readonly receiver: MattermostReceiver
   private readonly pickers: MattermostPickers
@@ -34,16 +34,16 @@ export class MattermostChat extends AgentChatSurface {
     this.client = new MattermostClient(settings)
     this.tools = new MattermostTools(store, this.messages, this.client, () => this.currentInstallation(), this.abort.signal)
     const routing = new MattermostRouting(store, config, sessions, this.messages, deps, this.client, this.abort.signal)
-    this.pickers = new MattermostPickers(this.client, (message, picker) => this.handleMessage(message, {
-      linkId: picker.linkId,
+    this.pickers = new MattermostPickers(this.client, (message, { scope, action }) => this.handleMessage(message, {
+      linkId: scope.linkId,
       isCurrentInstallation: async () => message.ref.installation === this.receiver.installation,
       route: async sender => {
         const route = await routing.route(message, sender)
-        if (!route || typeof route === "string" || !route.configure || route.owner.senderId !== picker.senderId) return
+        if (!route || typeof route === "string" || !route.configure || route.owner.senderId !== scope.senderId) return
         const configure = route.configure
         return { ...route, configure: async session => {
-          if (session?.id !== picker.sessionId || session?.modelId !== picker.modelId) {
-            return `Session changed. Send \`!${picker.command}\` for a fresh menu.`
+          if (session?.id !== scope.sessionId || session?.modelId !== scope.modelId) {
+            return `Session changed. Send \`!${action}\` for a fresh menu.`
           }
           return configure(session)
         } }
@@ -52,6 +52,7 @@ export class MattermostChat extends AgentChatSurface {
     this.receiver = new MattermostReceiver(settings, this.client, store, pool, async message => {
       if (message.text) return this.handleMessage(message, {
         route: sender => routing.route(message, sender),
+        turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
         loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
           ? () => this.threadContext(message) : undefined,
         loadUploads: message.files.length ? sender => stageFiles(this.client, store, message, sender, this.abort.signal) : undefined,
@@ -132,8 +133,8 @@ export class MattermostChat extends AgentChatSurface {
     const root = ref.direct ? ref.replyRoot : ref.thread
     const sent = await this.client.send(ref.conversation, root, render(ref, reply), this.abort.signal, files)
     const bot = this.receiver.bot
-    if (reply.picker && bot?.installation === ref.installation) {
-      this.pickers.open(sent.id, ref, reply.picker, bot, this.abort.signal)
+    if (isSessionPicker(reply.card) && bot?.installation === ref.installation) {
+      this.pickers.open(sent.id, ref, reply.card, bot, this.abort.signal)
     }
     return { ref, messageId: sent.id }
   }

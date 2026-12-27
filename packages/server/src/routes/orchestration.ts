@@ -9,7 +9,7 @@ import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SL
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
-import type { MattermostTools } from "../mattermost/tools.js"
+import type { AgentChatRegistry } from "../agentchat/registry.js"
 import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
@@ -253,7 +253,7 @@ export function registerOrchestration(
   outcomes?: OutcomeService,
   /** Whether the person behind a bot's Slack thread may still use it. */
   slackAccess?: (session: Session, source: Record<string, string>) => Promise<boolean>,
-  mattermost?: MattermostTools,
+  chats?: AgentChatRegistry,
 ) {
   const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
   app.addHook("onSend", async (request, _reply, payload) => {
@@ -350,8 +350,7 @@ export function registerOrchestration(
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const catalog = await platformToolCatalog(orchestrator.git)
-    const chatTools = !restricted && source && run.initiatorSource === "mattermost"
-      ? mattermost?.forTurn(caller, run.id, source) : undefined
+    const chatTools = restricted ? undefined : chats?.turnTools(caller, run, source)
     const registry = new PlatformToolRegistry(callerRole, undefined, chatTools?.catalog(catalog) ?? catalog)
     const server = alwaysLoadTools(new McpServer(
       { name: "orchestration", version: "1.0.0" },
