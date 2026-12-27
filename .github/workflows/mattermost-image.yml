@@ -44,5 +44,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
-          docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
+          # Publish just the tested runtime, not a separate attestation image.
+          docker push --platform linux/amd64 "$IMAGE"
+      - name: Verify anonymous access to the published tag
+        run: |
+          export DOCKER_CONFIG="$(mktemp -d)"
+          docker buildx imagetools inspect "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
