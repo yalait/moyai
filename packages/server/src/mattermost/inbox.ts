@@ -2,6 +2,7 @@ import type { AgentChatMessage } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
 import type { MattermostClient } from "./client.js"
 import { parsePosted, toAgentChatMessage, type Bot, type ChannelType, type Post } from "./messages.js"
+import type { MattermostPickers } from "./pickers.js"
 
 /** One receiver owns the cursor. Advance only after every channel has caught up. */
 export class MattermostInbox {
@@ -10,7 +11,8 @@ export class MattermostInbox {
   private readonly queues = new Map<string, Promise<void>>()
 
   constructor(private readonly bot: Bot, private readonly client: MattermostClient, private readonly store: Store,
-    private readonly signal: AbortSignal, private readonly deliver: (message: AgentChatMessage) => Promise<void>) {
+    private readonly signal: AbortSignal, private readonly deliver: (message: AgentChatMessage) => Promise<void>,
+    private readonly pickers?: MattermostPickers) {
     this.key = `mattermost:cursor:${bot.installation}`
   }
 
@@ -68,6 +70,9 @@ export class MattermostInbox {
   }
 
   async receive(raw: unknown) {
+    const choice = this.pickers?.incoming(raw, this.bot, this.signal)
+    // A reaction lookup may be forbidden on this installation. Do not tear down the message socket.
+    if (choice) return this.enqueue(choice.channel, () => choice.run().catch(() => {}))
     const event = parsePosted(raw)
     if (event.kind === "ignore") return
     if (event.kind === "sync") return this.enqueue(event.channelId, () => this.catchUp(event.channelId))

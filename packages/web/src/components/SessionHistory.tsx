@@ -1,7 +1,8 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
-import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, MessagesSquare, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { canSyncToChat, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { api } from "../v2-api"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
 import { usePhone } from "../phone"
@@ -226,14 +227,30 @@ export type OrganizationAction =
   | { kind: "Rename project" | "Delete project"; folder: SessionFolder }
   | { kind: "Rename session" | "Move to project"; session: Session }
   | { kind: "Sync with Slack"; session: Session }
+  | { kind: "Sync with Mattermost"; session: Session }
 
-export function SlackSyncAction({ session, isSlack, onAction }: {
+export function ChatSyncActions({ session, isSlack, onAction }: {
   session: Session; isSlack: boolean; onAction(action: OrganizationAction): void
 }) {
-  if (!canSyncToSlack(session)) return null
-  return <DropdownMenu.Item onSelect={() => onAction({ kind: "Sync with Slack", session })}>
-    <Slack size={15} />{isSlack ? "View Slack conversation" : "Sync with Slack"}
-  </DropdownMenu.Item>
+  const eligible = canSyncToChat(session) && !session.sharedBy
+  const [mattermost, setMattermost] = React.useState(false)
+  React.useEffect(() => {
+    if (!eligible || isSlack) return
+    let active = true
+    void api.chatSurfaceStatus("mattermost").then(status => {
+      if (active) setMattermost(status.available && status.linked)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [eligible, isSlack])
+  if (!eligible) return null
+  return <>
+    <DropdownMenu.Item onSelect={() => onAction({ kind: "Sync with Slack", session })}>
+      <Slack size={15} />{isSlack ? "View Slack conversation" : "Sync with Slack"}
+    </DropdownMenu.Item>
+    {!isSlack && mattermost && <DropdownMenu.Item onSelect={() => onAction({ kind: "Sync with Mattermost", session })}>
+      <MessagesSquare size={15} />Sync with Mattermost
+    </DropdownMenu.Item>}
+  </>
 }
 
 function CopyLinkAction({ session }: { session: Session }) {
@@ -383,7 +400,7 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
       {!session.sharedBy && <>
         <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
         <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
-        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        <ChatSyncActions session={session} isSlack={isSlack} onAction={onAction} />
         <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
       </>}
     </ActionsMenu>

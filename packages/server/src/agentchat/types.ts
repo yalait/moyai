@@ -19,6 +19,8 @@ export interface ConversationRef {
   conversation: string
   /** Slack thread_ts; Teams root message ID of a channel reply chain. */
   thread?: string
+  /** Delivery-only root for threaded replies in a DM. Does not split the conversation's session. */
+  replyRoot?: string
   /** A one-to-one conversation with the bot. */
   direct: boolean
 }
@@ -54,7 +56,9 @@ export interface AgentChatMessage {
 /** Platform-neutral rich content. Each surface renders it natively (Block Kit, Adaptive Cards). */
 export type AgentChatCard =
   | { kind: "signIn"; text: string; url: string; label: string; nonce: string }
-  | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string }
+  | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string
+      /** Recheck this binding before applying an interactive session choice. */
+      scope?: { senderId: string; linkId: string; sessionId?: string; modelId?: string } }
   | { kind: "notice"; text: string }
   | { kind: "link"; text: string; url: string; label: string }
 
@@ -62,6 +66,11 @@ export interface AgentChatReply {
   /** Plain fallback text. Always present so every surface can show something. */
   text: string
   card?: AgentChatCard
+  /** An owner-requested, session-scoped file, never a provider URL or local path. */
+  upload?: { sessionId: string; name: string } & (
+    | { kind: "image" }
+    | { kind: "upload" | "media" | "artifact"; id: string; size: number }
+  )
   /**
    * A layout native to the surface that produced it, such as Slack Block Kit
    * built by a Slack command. Only that surface renders it.

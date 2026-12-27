@@ -16,6 +16,7 @@ import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
+import { MattermostSyncDialog } from "./ChatSurfaceAccount"
 import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
@@ -335,6 +336,8 @@ export function Sidebar({
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
+      : activeAction?.kind === "Sync with Mattermost"
+      ? <MattermostSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction} />
       : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}

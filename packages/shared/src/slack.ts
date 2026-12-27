@@ -253,12 +253,13 @@ export interface SlackThreadPage {
   turns?: Record<string, string>
 }
 
-// Slack turns can resume personal chats, but cannot run as a bot or a background task.
-// A saved backlog draft is excluded: a Slack reply would start the task without it.
-export function canSyncToSlack(session: Session) {
+// Chat replies can resume personal sessions, but never start background work or publish private drafts.
+export function canSyncToChat(session: Session) {
   return session.status !== "archived" && !session.incognito && !session.botId && !session.isBotChat &&
     !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
 }
+
+export const canSyncToSlack = canSyncToChat
 
 export const SlackSyncRequest = z.object({
   channel: z.union([z.literal("dm"), z.string().regex(/^[CG][A-Z0-9]{1,31}$/)]),

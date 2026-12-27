@@ -1,4 +1,4 @@
-import type { Session } from "@moyai/shared"
+import type { Run, Session } from "@moyai/shared"
 import type { AgentChatSurface } from "./surface.js"
 import type { ChatSurfaceId } from "./types.js"
 
@@ -18,6 +18,12 @@ export class AgentChatRegistry {
 
   list(): AgentChatSurface[] {
     return [...this.surfaces.values()]
+  }
+
+  /** A message cannot opt into tools from a surface that didn't initiate the run. */
+  turnTools(session: Session, run: Pick<Run, "id" | "initiatorSource">, source?: Record<string, string>) {
+    if (!source?.kind || source.kind !== run.initiatorSource) return
+    return this.get(source.kind)?.tools?.forTurn(session, run.id, source)
   }
 
   /** The surface whose conversation shares this session's web messages, if any. */

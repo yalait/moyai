@@ -1,11 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { ATTACHMENT_PROMPT, hasVisibleText, type PlatformToolCatalog, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { PostHogFeedback } from "../posthog-feedback.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import {
-  SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
+  SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceContext, type WorkspaceSessions,
 } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
@@ -25,6 +28,8 @@ export interface AgentChatDeps {
   login?: SenderLogin
   isActive?: (directoryId: string) => Promise<boolean>
   listModels?: ModelCatalog
+  listEfforts?: LiteLLMGateway["supportedEfforts"]
+  feedback?: Pick<PostHogFeedback, "capture">
 }
 
 export interface WebMessageShare {
@@ -61,6 +66,13 @@ const turnNotices: Partial<Record<Exclude<TurnNotice, object>, string>> = {
  */
 export abstract class AgentChatSurface {
   readonly messages: WorkspaceMessages
+  /** Optional tools scoped to a turn initiated on this surface. */
+  readonly tools?: {
+    forTurn(session: Session, runId: string, source: Record<string, string>): {
+      catalog(base: PlatformToolCatalog): PlatformToolCatalog
+      register(registerTool: McpServer["registerTool"]): void
+    } | undefined
+  }
   protected readonly box: SecretBox
   protected readonly abort = new AbortController()
   protected readonly publicUrl: string
@@ -124,6 +136,9 @@ export abstract class AgentChatSurface {
    * chat message showing the owner is there, so without this hook they only reach direct chats.
    */
   isMember?(ref: ConversationRef, senderId: string): Promise<boolean>
+
+  /** Opt-in: connect an owner's personal web session to their linked direct chat. */
+  syncDirect?(session: Pick<Session, "id" | "userId" | "teamId">): Promise<void>
 
   /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
   readonly installation?: string
@@ -195,16 +210,19 @@ export abstract class AgentChatSurface {
   }
 
   /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
-  protected async handleMessage(message: AgentChatMessage) {
+  protected async handleMessage(message: AgentChatMessage,
+    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"> = {}) {
     const { ref } = message
     if (!ref.direct && message.intent === "reply" && !message.text) return
     const ts = (message.receivedAt / 1000).toFixed(6)
     const result = await this.messages.handle(ref.installation, {
+      ...hooks,
       source: {
         kind: this.id, channel: ref.conversation, ts, senderId: message.sender.id,
         botUserId: message.botName ?? this.displayName,
         delivery: ref.direct ? "dm" : "thread",
         ...(ref.thread && { threadTs: ref.thread }),
+        ...(ref.replyRoot && { replyRoot: ref.replyRoot }),
         ...(message.intent === "reply" && { intent: "reply" }),
       },
       sender: { id: message.sender.id },
@@ -261,6 +279,12 @@ export abstract class AgentChatSurface {
     const binding = bindings.find(item => item.sessionId === session.id)
     const sender = binding && await this.messages.storedLinkedSender(installation, session, binding.senderId)
     if (!sender) return
+    if (binding.directLinkId) {
+      if (binding.directLinkId !== sender.linkId) return
+      const ref: ConversationRef = { surface: this.id, installation, conversation: binding.conversationId,
+        direct: true, replyRoot: binding.replyRoot }
+      return { ref, senderId: sender.senderId, linkId: sender.linkId }
+    }
     const sources = (await this.store.listEvents(session.id)).map(event => event.payload.source as Record<string, string> | undefined)
     const source = sources.findLast(item => item?.kind === this.id
       && (item.threadTs ? `${item.channel}:${item.threadTs}` : item.channel) === binding.conversationId)
@@ -268,6 +292,7 @@ export abstract class AgentChatSurface {
     const ref: ConversationRef = {
       surface: this.id, installation, conversation: source.channel, direct: source.delivery === "dm",
       ...(source.threadTs && { thread: source.threadTs }),
+      ...(source.replyRoot && { replyRoot: source.replyRoot }),
     }
     return { ref, senderId: sender.senderId, linkId: sender.linkId }
   }

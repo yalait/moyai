@@ -1,3 +1,4 @@
+import { ATTACHMENT_PROMPT } from "@moyai/shared"
 import { z } from "zod"
 import type { AgentChatMessage } from "../agentchat/types.js"
 
@@ -51,16 +52,17 @@ export function toAgentChatMessage(post: Post, type: ChannelType, bot: Bot): Age
   const mention = new RegExp(`(?<![\\p{L}\\p{N}_.@+-])@${username}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`, "iu")
   const mentioned = mention.test(post.message)
   if (!direct && !mentioned && !post.root_id) return
-  const text = post.message.replace(mention, "").trim()
+  const files = post.file_ids?.map(id => ({ id })) ?? []
+  const text = post.message.replace(mention, "").trim() || (files.length ? ATTACHMENT_PROMPT : "")
   // Empty, explicitly addressed messages get a usage hint rather than a turn.
-  if (!text && !mentioned && !(direct && post.file_ids?.length)) return
+  if (!text && !mentioned) return
   return {
     id: post.id, sender: { id: post.user_id }, botName: bot.username,
     ref: {
       surface: "mattermost", installation: bot.installation, conversation: post.channel_id, direct,
-      ...(!direct && { thread: post.root_id || post.id }),
+      ...(direct ? { replyRoot: post.root_id || post.id } : { thread: post.root_id || post.id }),
     },
-    receivedAt: post.create_at, text, mentioned, files: [],
+    receivedAt: post.create_at, text, mentioned, files,
     intent: direct ? "dm" : mentioned ? "mention" : "reply",
   }
 }
