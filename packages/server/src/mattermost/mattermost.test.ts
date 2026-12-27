@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
 import { createServer } from "node:http"
+import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
@@ -72,7 +73,9 @@ async function harness(t: TestContext, pool?: pg.Pool) {
         const session = await store.getSession(params.sessionId)
         assert.ok(session)
         const uploads = await store.attachments.claim(session, params.uploads)
-        await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, uploads })
+        await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, source: params.message?.source, uploads })
+      } else if (params.message) {
+        await store.appendEvent(params.sessionId, run.id, "user_message", { text: params.prompt, source: params.message.source })
       }
       await params.onQueued?.(store, run.id, 0)
       await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: `answer ${starts.length}` })
@@ -105,6 +108,10 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     if (path === "/files" && req.method === "POST" && body.includes("note.txt") && body.includes("test")) {
       return answer({ file_infos: [{ id: "sentfile" }] })
     }
+    if (path === "/files" && req.method === "POST") {
+      if (body.includes("image-") && body.includes("generated-bytes")) return answer({ file_infos: [{ id: "picture" }] })
+      if (body.includes("demo.mp4") && body.includes("video-bytes")) return answer({ file_infos: [{ id: "video" }] })
+    }
     if (path === "/posts" && req.method === "POST") {
       sent.push(JSON.parse(body))
       if (sent.at(-1)?.message === "uncertain") return res.destroy()
@@ -118,9 +125,9 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   })
   const sockets: WebSocket[] = []
   const wss = new WebSocketServer({ server, path: "/chat/api/v4/websocket" })
-  const socketActions: string[] = []
+  const socketActions: Array<{ action: string; data?: { parent_id?: string } }> = []
   wss.on("connection", (socket, req) => {
-    socket.on("message", value => socketActions.push(JSON.parse(value.toString()).action))
+    socket.on("message", value => socketActions.push(JSON.parse(value.toString())))
     if (req.headers.authorization !== "Bearer test-bot") return socket.close()
     sockets.push(socket)
     socket.send(JSON.stringify({ event: "posted", data: { post: post("early", "link", { channel_id: "dm" }) } }))
@@ -154,7 +161,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     send(post("link1", "link", { channel_id: "dm" }))
     await until(() => sent.length === 1, "link instructions")
     assert.equal(sent[0].channel_id, "dm")
-    assert.equal(sent[0].root_id, undefined)
+    assert.equal(sent[0].root_id, "link1")
     const code = /`(u1\.[0-9a-f]{32})`/.exec(sent[0].message)?.[1]
     assert.ok(code)
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
@@ -203,7 +210,7 @@ test("mentions create threads, replies continue them, duplicates and unrelated e
   assert.equal(sent.at(-1)?.root_id, "p3")
   send(post("dm1", "private task", { channel_id: "dm" }))
   await until(() => sent.some(p => p.message.includes("answer 4")), "DM")
-  assert.equal(sent.at(-1)?.root_id, undefined)
+  assert.equal(sent.at(-1)?.root_id, "dm1")
   assert.equal(sent.at(-1)?.channel_id, "dm")
 })
 
@@ -305,6 +312,51 @@ function dmDriver({ sent, send }: { sent: { message: string }[]; send: (value: u
   }
 }
 
+test("DM replies follow the originating post or existing root without forking the session", async t => {
+  const h = await harness(t)
+  await h.link()
+  const ask = async (id: string, message: string, root_id = "") => {
+    const before = h.sent.length
+    h.send(post(id, message, { channel_id: "dm", root_id }))
+    await until(() => h.sent.length > before, `DM reply to ${id}`)
+    assert.equal(h.sent[before].channel_id, "dm")
+    assert.equal(h.sent[before].root_id, root_id || id)
+  }
+  await ask("setup", "!harness codex other-model")
+  await ask("first", "work")
+  await ask("second", "continue", "first")
+  await ask("third", "!model", "first")
+  await ask("next", "another question")
+  assert.equal(h.starts.length, 3)
+  const session = (await h.store.getSession(h.starts[0].sessionId))!
+  assert.ok(h.starts.every(start => start.sessionId === session.id))
+  assert.equal(session.modelId, "other-model")
+  assert.deepEqual(h.starts.map(start => start.message?.source.replyRoot), ["first", "first", "next"])
+  await until(() => h.socketActions.some(event => event.action === "user_typing" && event.data?.parent_id === "first"), "thread typing")
+
+  const fromWeb = async (root: string) => {
+    const before = h.sent.length
+    const run = RunSchema.parse({
+      id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "completed", prompt: "from web",
+      modelId: session.modelId, harnessId: session.harnessId, writerEpoch: 1,
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    })
+    await h.store.createRun(run)
+    const event = await h.store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
+    const share = await h.chat.webMessage(session)
+    assert.ok(share)
+    await share.onQueued(h.store, run.id, event.seq)
+    await h.store.appendEvent(session.id, run.id, "assistant_message", { text: "web answer" })
+    share.publish(run.id)
+    await until(() => h.sent.length === before + 2, "web prompt and answer")
+    assert.deepEqual(h.sent.slice(before).map(p => p.root_id), [root, root])
+  }
+  await fromWeb("next")
+  await ask("reset", "!new")
+  await ask("sync", `!sync ${session.id}`, "first")
+  await fromWeb("first")
+})
+
 test("DM commands set the first harness and model without running a task; preferences, new and sync stay local", async t => {
   const h = await harness(t)
   await h.link()
@@ -358,6 +410,39 @@ test("authorized DM files are imported via the regular upload store and can be r
   assert.equal(h.starts.length, 1)
 })
 
+test("!file delivers published agent images and videos to the requesting DM thread only", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("show the result")
+  const { sessionId } = h.starts[0]
+  const name = `image-${randomUUID()}.png`
+  await h.store.saveImage(sessionId, name, Buffer.from("generated-bytes"))
+  await h.store.appendEvent(sessionId, null, "generated_image", { name, sourceSession: "another" })
+  await h.store.appendEvent(sessionId, null, "generated_image", { name: "../outside.png" })
+  await h.store.appendEvent(sessionId, null, "generated_image", { name })
+  const data = Buffer.from("video-bytes")
+  const { media } = await h.store.media.save({
+    sessionId, requestKey: randomUUID(), name: `${randomUUID()}.mp4`, mimeType: "video/mp4",
+    size: data.length, signal: new AbortController().signal, read: async () => Readable.from(data),
+  })
+  const video = { ...media, kind: "video", filename: "demo.exe" }
+  await h.store.appendEvent(sessionId, null, "shared_file", video)
+  await h.store.appendEvent(sessionId, null, "shared_file", video)
+  assert.equal(await dm("!files"), `\`!file 1\` - ${name}\n\`!file 2\` - demo.mp4`)
+  await dm("!file 1", "image-request")
+  assert.deepEqual(h.sent.at(-1)?.file_ids, ["picture"])
+  assert.equal(h.sent.at(-1)?.root_id, "image-request")
+  await dm("!file 2", "video-request")
+  assert.deepEqual(h.sent.at(-1)?.file_ids, ["video"])
+  assert.equal(h.sent.at(-1)?.root_id, "video-request")
+  h.send(post("public", "@moyai !file 1"))
+  await until(() => h.sent.some(p => p.root_id === "public"), "channel refusal")
+  assert.match(h.sent.at(-1)!.message, /private chat/)
+  assert.equal(h.sent.at(-1)?.file_ids, undefined)
+  assert.equal(h.starts.length, 1)
+})
+
 test("switching an existing session rebinds the DM; typing goes over the original socket", async t => {
   const h = await harness(t)
   await h.link()
@@ -371,7 +456,7 @@ test("switching an existing session rebinds the DM; typing goes over the origina
   const session = await h.store.getSession(h.starts[1].sessionId)
   assert.equal(session?.modelId, "other-model")
   assert.equal(session?.harnessId, "codex")
-  await until(() => h.socketActions.includes("user_typing"), "typing")
+  await until(() => h.socketActions.some(event => event.action === "user_typing"), "typing")
 })
 
 test("sleep, explicit steering and revocation stay inside one authorized thread", async t => {

@@ -10,7 +10,8 @@ import type { MattermostClient } from "./client.js"
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
   "`!post-to <channel-id> <task>` permits one message to a channel you share with the bot.",
-  "DM: `!files` lists uploads, `!file <number>` sends one. `!bot` lists your bots, `!bot <id>` starts one.",
+  "DM: `!files` lists uploads and agent images/videos. `!file <number>` sends one.",
+  "DM: `!bot` lists your bots, `!bot <id>` starts one.",
   "DM: `!sync <session-id>` connects your web session. `!new` stops sharing.",
   "Channel thread: `!allow @user`, `!revoke @user`, `!sleep` (mention me to resume).",
 ].join("\n")
@@ -158,7 +159,7 @@ export class MattermostRouting {
     if (previous?.id === id) return "Already connected to this session."
     if (previous) return "Send `!new` to disconnect your current session before syncing another."
     const bound = await this.messages.rebindConversation(installation, sender.senderId, userId, conversation, null, id,
-      undefined, sender.linkId)
+      undefined, { linkId: sender.linkId, replyRoot: message.ref.replyRoot })
     return bound ? "Connected. Future messages from this session are shared here. Send `!new` to disconnect." : "Session already connected or link changed."
   }
 }

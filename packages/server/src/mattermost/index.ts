@@ -54,7 +54,9 @@ export class MattermostChat extends AgentChatSurface {
   }
 
   override async showTyping(ref: ConversationRef) {
-    if (ref.installation === this.receiver.installation) this.receiver.typing(ref.conversation, ref.thread)
+    if (ref.installation === this.receiver.installation) {
+      this.receiver.typing(ref.conversation, ref.direct ? ref.replyRoot : ref.thread)
+    }
   }
 
   override async isMember(ref: ConversationRef, senderId: string) {
@@ -66,7 +68,8 @@ export class MattermostChat extends AgentChatSurface {
     if (ref.installation !== this.receiver.installation) throw new Error("Mattermost installation unavailable")
     if (reply.upload && !ref.direct) throw new Error("Files can only be retrieved in DMs")
     const files = reply.upload ? [await sendFile(this.client, this.store, ref.conversation, reply.upload, this.abort.signal)] : undefined
-    const sent = await this.client.send(ref.conversation, ref.direct ? undefined : ref.thread, render(ref, reply), this.abort.signal, files)
+    const root = ref.direct ? ref.replyRoot : ref.thread
+    const sent = await this.client.send(ref.conversation, root, render(ref, reply), this.abort.signal, files)
     return { ref, messageId: sent.id }
   }
 

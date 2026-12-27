@@ -71,7 +71,8 @@ export async function steer(
   } else {
     const origin = turn?.source as Record<string, unknown> | undefined
     if (!origin || origin.kind !== message.source?.kind || origin.linkId !== message.source?.linkId
-      || origin.channel !== message.source?.channel || origin.threadTs !== message.source?.threadTs) return "pending"
+      || origin.channel !== message.source?.channel || origin.threadTs !== message.source?.threadTs
+      || origin.replyRoot !== message.source?.replyRoot) return "pending"
   }
   if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
     || session.writerEpoch !== active.writerEpoch) return "pending"

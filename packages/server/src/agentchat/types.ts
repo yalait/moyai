@@ -19,6 +19,8 @@ export interface ConversationRef {
   conversation: string
   /** Slack thread_ts; Teams root message ID of a channel reply chain. */
   thread?: string
+  /** Delivery-only root for threaded replies in a DM. Does not split the conversation's session. */
+  replyRoot?: string
   /** A one-to-one conversation with the bot. */
   direct: boolean
 }
@@ -63,7 +65,10 @@ export interface AgentChatReply {
   text: string
   card?: AgentChatCard
   /** An owner-requested, session-scoped file, never a provider URL or local path. */
-  upload?: { sessionId: string; id: string; name: string; size: number }
+  upload?: { sessionId: string; name: string } & (
+    | { kind: "image" }
+    | { kind: "upload" | "media"; id: string; size: number }
+  )
   /**
    * A layout native to the surface that produced it, such as Slack Block Kit
    * built by a Slack command. Only that surface renders it.

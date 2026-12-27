@@ -211,6 +211,7 @@ export abstract class AgentChatSurface {
         botUserId: message.botName ?? this.displayName,
         delivery: ref.direct ? "dm" : "thread",
         ...(ref.thread && { threadTs: ref.thread }),
+        ...(ref.replyRoot && { replyRoot: ref.replyRoot }),
         ...(message.intent === "reply" && { intent: "reply" }),
       },
       sender: { id: message.sender.id },
@@ -269,7 +270,8 @@ export abstract class AgentChatSurface {
     if (!sender) return
     if (binding.directLinkId) {
       if (binding.directLinkId !== sender.linkId) return
-      const ref: ConversationRef = { surface: this.id, installation, conversation: binding.conversationId, direct: true }
+      const ref: ConversationRef = { surface: this.id, installation, conversation: binding.conversationId,
+        direct: true, replyRoot: binding.replyRoot }
       return { ref, senderId: sender.senderId, linkId: sender.linkId }
     }
     const sources = (await this.store.listEvents(session.id)).map(event => event.payload.source as Record<string, string> | undefined)
@@ -279,6 +281,7 @@ export abstract class AgentChatSurface {
     const ref: ConversationRef = {
       surface: this.id, installation, conversation: source.channel, direct: source.delivery === "dm",
       ...(source.threadTs && { thread: source.threadTs }),
+      ...(source.replyRoot && { replyRoot: source.replyRoot }),
     }
     return { ref, senderId: sender.senderId, linkId: sender.linkId }
   }

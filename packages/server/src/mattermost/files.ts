@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import { blob } from "node:stream/consumers"
-import { MAX_UPLOADS, Upload, uploadError, type Session } from "@moyai/shared"
+import { GeneratedImageName, MAX_UPLOADS, SharedFile, SharedMediaName, Upload, uploadError, type Session } from "@moyai/shared"
 import type { AgentChatMessage, AgentChatReply } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
 import { checked } from "../routes/uploads.js"
@@ -38,23 +38,60 @@ export async function stageFiles(client: MattermostClient, store: Store, message
   }
 }
 
-/** Only files attached in this session, not arbitrary workspace paths or URLs. */
+type DeliveryFile = NonNullable<AgentChatReply["upload"]>
+
+/** Only published items of this session. Never follow a source session, workspace path or URL. */
 export async function sessionFiles(store: Store, session: Session, selection: string): Promise<AgentChatReply | string> {
   const events = await store.listEvents(session.id)
-  const files = events.filter(e => e.kind === "user_message").flatMap(e => Upload.array().safeParse(e.payload.uploads).data ?? [])
-  if (!files.length) return "No user uploads in this session."
+  const files: DeliveryFile[] = []
+  const seen = new Set<string>()
+  for (const { kind, payload } of events) {
+    if (payload.sourceSession && payload.sourceSession !== session.id) continue
+    if (kind === "user_message") {
+      for (const file of Upload.array().safeParse(payload.uploads).data ?? []) {
+        if (!uploadError(file)) files.push({ kind: "upload", sessionId: session.id, ...file })
+      }
+    } else if (kind === "generated_image") {
+      const name = GeneratedImageName.safeParse(payload.name).data
+      if (name && !seen.has(name)) {
+        seen.add(name)
+        files.push({ kind: "image", sessionId: session.id, name })
+      }
+    } else if (kind === "shared_file") {
+      const media = SharedFile.safeParse(payload).data
+      if (!media || seen.has(media.name)) continue
+      seen.add(media.name)
+      // Keep the extension derived from the actual bytes by the publication endpoint.
+      const stem = media.filename.replace(/\.[^.]*$/, "").slice(0, 250) || "media"
+      const name = stem + media.name.slice(media.name.lastIndexOf("."))
+      files.push({ kind: "media", sessionId: session.id, id: media.name, name, size: media.size })
+    }
+  }
+  if (!files.length) return "No files in this session."
   if (!selection) return files.slice(-20).map((f, i) => `\`!file ${Math.max(0, files.length - 20) + i + 1}\` - ${f.name}`).join("\n")
   const file = /^\d+$/.test(selection) ? files[Number(selection) - 1] : undefined
-  if (!file || uploadError(file)) return "Choose a file number from `!files`."
-  return { text: "File from Moyai", upload: { sessionId: session.id, ...file } }
+  if (!file) return "Choose a file number from `!files`."
+  return { text: "File from Moyai", upload: file }
 }
 
 export async function sendFile(client: MattermostClient, store: Store, channel: string,
-  file: NonNullable<AgentChatReply["upload"]>, signal: AbortSignal) {
-  if (uploadError(file)) throw new Error("Invalid upload")
-  const stored = await store.attachments.read(file.sessionId, file.id)
-  if (!stored) throw new Error("File unavailable")
-  const bytes = await blob(stored.body)
+  file: DeliveryFile, signal: AbortSignal) {
+  if (file.kind === "image") {
+    const image = await store.getImage(file.sessionId, GeneratedImageName.parse(file.name))
+    if (!image || uploadError({ name: file.name, size: image.length })) throw new Error("Image unavailable")
+    return client.upload(channel, file.name, new Blob([Uint8Array.from(image)]), signal)
+  }
+  let body: Readable | undefined
+  if (file.kind === "media") {
+    const media = await store.media.get(file.sessionId, SharedMediaName.parse(file.id))
+    if (!media || media.size !== file.size) throw new Error("Media unavailable")
+    body = await store.media.read(file.sessionId, file.id, 0, file.size - 1)
+  } else {
+    if (uploadError(file)) throw new Error("Invalid upload")
+    body = (await store.attachments.read(file.sessionId, file.id))?.body
+  }
+  if (!body) throw new Error("File unavailable")
+  const bytes = await blob(body)
   if (bytes.size !== file.size) throw new Error("Invalid file size")
   return client.upload(channel, file.name, bytes, signal)
 }

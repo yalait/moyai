@@ -60,7 +60,7 @@ export function toAgentChatMessage(post: Post, type: ChannelType, bot: Bot): Age
     id: post.id, sender: { id: post.user_id }, botName: bot.username,
     ref: {
       surface: "mattermost", installation: bot.installation, conversation: post.channel_id, direct,
-      ...(!direct && { thread: post.root_id || post.id }),
+      ...(direct ? { replyRoot: post.root_id || post.id } : { thread: post.root_id || post.id }),
     },
     receivedAt: post.create_at, text, mentioned, files,
     intent: direct ? "dm" : mentioned ? "mention" : "reply",

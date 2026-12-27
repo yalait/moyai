@@ -450,7 +450,8 @@ export class WorkspaceMessages {
 
   /** Existing conversation grants are authoritative, including sessions predating source metadata. */
   async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
-    const result: Array<{ sessionId: string; senderId: string; conversationId: string; openingMessageId?: string; directLinkId?: string }> = []
+    type Address = { openingMessageId?: string; directLinkId?: string; replyRoot?: string }
+    const result: Array<Address & { sessionId: string; senderId: string; conversationId: string }> = []
     const senders = `${this.channel.id}:sender:${installation}:`
     for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
@@ -459,10 +460,11 @@ export class WorkspaceMessages {
       const senderId = key.slice(senders.length)
       const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
       for (const grant of await this.store.listGatewayGrants(prefix)) {
-        const binding = this.box.open<{ id: string; openingMessageId?: string; directLinkId?: string }>(grant.key, grant.encrypted)
+        const binding = this.box.open<Address & { id: string }>(grant.key, grant.encrypted)
         if (binding) result.push({
           sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length), openingMessageId: binding.openingMessageId,
           ...(binding.directLinkId && { directLinkId: binding.directLinkId }),
+          ...(binding.replyRoot && { replyRoot: binding.replyRoot }),
         })
       }
     }
@@ -501,7 +503,7 @@ export class WorkspaceMessages {
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
     fromSessionId: string | null, toSessionId: string, onBound?: (tx: Store) => Promise<void>,
-    directLinkId?: string,
+    direct?: { linkId: string; replyRoot?: string },
   ) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
     const slot = (sessionId: string) => `${this.channel.id}:bound:${installation}:${senderId}:${userId}:${sessionId}`
@@ -509,10 +511,10 @@ export class WorkspaceMessages {
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
       if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
-      if (directLinkId) {
+      if (direct) {
         const senderKey = `${this.channel.id}:sender:${installation}:${senderId}`
         const link = this.sender(senderKey, await tx.getGatewayGrant(senderKey))
-        if (link?.linkId !== directLinkId || link.account?.userId !== userId) return raw
+        if (link?.linkId !== direct.linkId || link.account?.userId !== userId) return raw
       }
       await tx.updateGatewayGrant(slot(toSessionId), async held => {
         rebound = !held
@@ -523,7 +525,8 @@ export class WorkspaceMessages {
       if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async held =>
         this.box.open<{ conversationId: string }>(slot(fromSessionId), held)?.conversationId === conversationId ? null : held)
       await onBound?.(tx)
-      return this.box.seal(key, { ...binding, id: toSessionId, ...(directLinkId && { directLinkId }) })
+      return this.box.seal(key, { ...binding, id: toSessionId,
+        ...(direct && { directLinkId: direct.linkId, replyRoot: direct.replyRoot }) })
     })
     return rebound
   }
