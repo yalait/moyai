@@ -211,7 +211,8 @@ export abstract class AgentChatSurface {
 
   /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
   protected async handleMessage(message: AgentChatMessage,
-    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads" | "turnProblem"> = {}) {
+    hooks: Pick<WorkspaceContext, "route" | "linkId" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"
+      | "turnProblem" | "progress" | "onDecision"> = {}) {
     const { ref } = message
     if (!ref.direct && message.intent === "reply" && !message.text) return
     const ts = (message.receivedAt / 1000).toFixed(6)

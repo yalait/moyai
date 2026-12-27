@@ -19,7 +19,7 @@ export class MattermostClient {
   constructor(private readonly settings: MattermostSettings) {}
 
   private async request<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal,
-    body?: unknown, method: "GET" | "POST" | "PUT" = body === undefined ? "GET" : "POST"): Promise<T> {
+    body?: unknown, method: "GET" | "POST" | "PUT" | "DELETE" = body === undefined ? "GET" : "POST"): Promise<T> {
     const operation = `${method} ${path.split("/")[1]}`
     try {
       const res = await fetch(`${this.settings.baseUrl}/api/v4${path}`, {
@@ -33,7 +33,7 @@ export class MattermostClient {
         await res.body?.cancel()
         throw new MattermostApiError(res.status, operation, delay)
       }
-      return schema.parse(await res.json())
+      return schema.parse(res.status === 204 ? undefined : await res.json())
     } catch (error) {
       if (error instanceof MattermostApiError) throw error
       // Network failures and malformed success responses are uncertain writes.
@@ -59,6 +59,15 @@ export class MattermostClient {
 
   react(postId: string, userId: string, emoji: string, signal: AbortSignal) {
     return this.request("/reactions", z.unknown(), signal, { post_id: postId, user_id: userId, emoji_name: emoji })
+  }
+
+  async unreact(postId: string, userId: string, emoji: string, signal: AbortSignal) {
+    const path = `/users/${segment(userId)}/posts/${segment(postId)}/reactions/${encodeURIComponent(emoji)}`
+    try {
+      await this.request(path, z.unknown(), signal, undefined, "DELETE")
+    } catch (error) {
+      if (!(error instanceof MattermostApiError && error.status === 404)) throw error
+    }
   }
 
   async hasReaction(postId: string, userId: string, emoji: string, signal: AbortSignal) {

@@ -105,6 +105,13 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     if (path === "/channels/dm/members/u1") return answer({ channel_id: "dm", user_id: "u1" })
     if (path === "/posts/root/thread") return answer({ posts: history })
     if (/^\/posts\/[^/]+\/reactions$/.test(path)) return answer(reactions.filter(r => r.post_id === path.split("/")[2]))
+    const remove = /^\/users\/bot\/posts\/([^/]+)\/reactions\/([^/]+)$/.exec(path)
+    if (remove && req.method === "DELETE") {
+      const index = reactions.findIndex(r => r.user_id === "bot" && r.post_id === remove[1] && r.emoji_name === remove[2])
+      if (index < 0) return res.writeHead(404).end()
+      reactions.splice(index, 1)
+      return res.writeHead(204).end()
+    }
     if (path.startsWith("/posts/") && req.method === "GET") return answer(history[path.split("/")[2]])
     let body = ""
     for await (const chunk of req) body += chunk
@@ -429,6 +436,35 @@ test("a first mention in an existing channel thread adds only earlier, visible, 
   assert.doesNotMatch(h.starts[1].prompt, /original question/)
   await dmDriver(h)("@moyai private")
   assert.equal(h.requests.filter(p => p.endsWith("/thread")).length, 1)
+})
+
+test("slow turns show only the bot's current activity on the prompt, not the thread root", async t => {
+  const h = await harness(t)
+  await h.link()
+  const watch = h.sessions.watchEvents
+  let tool: (() => void) | undefined
+  let complete: (() => void) | undefined
+  h.sessions.watchEvents = (id, cursor, receive, fail) => watch(id, cursor, event => {
+    if (event.kind !== "assistant_message") return receive(event)
+    tool = () => receive({ ...event, kind: "tool_call", payload: { name: "private-tool" } })
+    complete = () => receive(event)
+  }, fail)
+  const other = { user_id: "u2", post_id: "slow", emoji_name: "wrench" }
+  h.reactions.push(other)
+  h.send(post("slow", "@moyai investigate", { root_id: "root" }))
+  const active = () => h.reactions.filter(r => r.user_id === "bot")
+  await until(() => !!tool && active().length === 1, "started")
+  assert.deepEqual(active(), [{ user_id: "bot", post_id: "slow", emoji_name: "hourglass_flowing_sand" }])
+  tool!()
+  tool!()
+  await until(() => active().some(r => r.emoji_name === "wrench"), "tool")
+  assert.deepEqual(active(), [{ user_id: "bot", post_id: "slow", emoji_name: "wrench" }])
+  assert.equal(h.sent.length, 1) // only the account link
+  complete!()
+  await until(() => h.sent.length === 2 && active().length === 0, "answer and clear")
+  assert.deepEqual(h.reactions, [other])
+  assert.equal(h.sent[1].root_id, "root")
+  assert.equal(h.requests.filter(path => path === "/reactions").length, 2)
 })
 
 test("DM replies follow the originating post or existing root without forking the session", async t => {
