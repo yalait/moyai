@@ -12,6 +12,7 @@ import type { MattermostPickers } from "./pickers.js"
 export class MattermostReceiver {
   bot?: Bot
   get installation() { return this.bot?.installation }
+  state: "connecting" | "running" | "standby" | "unavailable" = "connecting"
   private backoff = 1000
   private socket?: WebSocket
   private sequence = 0
@@ -39,8 +40,13 @@ export class MattermostReceiver {
           await inbox.initialize()
           await this.listen(inbox, active)
         })
-        if (!leader) delay = 10_000
+        if (!leader) {
+          // A different replica owns this installation's advisory lock.
+          this.state = "standby"
+          delay = 10_000
+        } else this.state = "unavailable"
       } catch (error) {
+        this.state = "unavailable"
         if (error instanceof MattermostApiError && [401, 403].includes(error.status)) this.bot = undefined
         if (!signal.aborted) console.warn("Mattermost receiver unavailable; reconnecting")
       }
@@ -125,6 +131,7 @@ export class MattermostReceiver {
         clearTimeout(deadline)
         hello = true
         this.socket = ws
+        this.state = "running"
         this.backoff = 1000
         void sync()
       } else if (hello && (raw.event === "posted" || raw.event === "reaction_added")) {

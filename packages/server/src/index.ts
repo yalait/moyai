@@ -74,6 +74,7 @@ import type { AgentChatDeps } from "./agentchat/surface.js"
 import { isChatSurfaceId } from "./agentchat/types.js"
 import { registerAgentChatRoutes } from "./routes/agentchat.js"
 import { MattermostChat } from "./mattermost/index.js"
+import { registerMattermostRoutes } from "./routes/mattermost.js"
 import { TeamsChat } from "./teams/index.js"
 import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
@@ -407,8 +408,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     listEfforts: (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
     feedback: postHogFeedback,
   }
-  const mattermost = config.mattermost && new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool)
+  const mattermost = config.databaseUrl
+    ? new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool)
+    : undefined
   if (mattermost) chats.register(mattermost)
+  registerMattermostRoutes(app, config, mattermost)
   registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
     slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
     chats)

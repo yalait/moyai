@@ -43,6 +43,41 @@ async function mountConnections(t: TestContext) {
   return { server, api, root, window }
 }
 
+test("Mattermost workspace settings verify credentials and explain deployment fallback before removal", async t => {
+  const { server, api, root, window } = await mountConnections(t)
+  const { default: Mattermost } = await server.ssrLoadModule("/components/Mattermost.tsx") as typeof import("../src/components/Mattermost")
+  const deployment = { revision: null, deployment: true, fallback: true, state: "running", username: "moyai", baseUrl: "https://chat.example" }
+  const saved = { ...deployment, revision: "saved", deployment: false }
+  t.mock.method(api, "mattermostStatus", async () => deployment)
+  t.mock.method(api, "testMattermost", async () => deployment)
+  const saves = t.mock.method(api, "saveMattermost", async (_revision: string | null, credentials?: object) => credentials ? saved : deployment)
+  const doc = window.document
+  const click = async (label: string, scope: ParentNode = doc) => {
+    const button = [...scope.querySelectorAll("button")].find(b => b.textContent === label)
+    assert.ok(button, label)
+    await act(async () => button.click())
+  }
+  await act(async () => root.render(React.createElement(Mattermost)))
+  assert.match(doc.body.textContent!, /@moyai/)
+  await click("Test connection")
+  assert.match(doc.body.textContent!, /Bot credentials verified/)
+  await click("Override credentials")
+  const token = doc.querySelector<HTMLInputElement>('input[name="botToken"]')!
+  assert.equal(token.type, "password")
+  assert.equal(token.value, "")
+  token.value = "replacement"
+  await click("Verify & connect")
+  assert.deepEqual(saves.mock.calls[0].arguments, [null, { baseUrl: deployment.baseUrl, botToken: "replacement" }])
+  assert.equal(doc.querySelector('input[name="botToken"]'), null)
+  await click("Remove override")
+  const dialog = doc.querySelector('[role="dialog"]')!
+  assert.match(dialog.textContent!, /use the bot configured by your deployment again/)
+  assert.equal(saves.mock.callCount(), 1)
+  await click("Remove override", dialog)
+  assert.deepEqual(saves.mock.calls[1].arguments, ["saved", undefined])
+  assert.match(doc.body.textContent!, /managed by your deployment/)
+})
+
 test("Mattermost sync asks before sharing, displays a DM conflict and refreshes the composer after success", async t => {
   const { server, api, root, window } = await mountConnections(t)
   const { MattermostSyncDialog } = await server.ssrLoadModule("/components/ChatSurfaceAccount.tsx") as typeof import("../src/components/ChatSurfaceAccount")
@@ -250,14 +285,14 @@ test("1Password shows a monochrome mark, vault count, and Configure action", () 
   }
 })
 
-test("1Password is available only in the supported admin workspace view", async t => {
+test("Workspace apps respect delegated permissions and 1Password is available only in the supported admin view", async t => {
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   t.after(() => server.close())
   const { Connections } = await server.ssrLoadModule("/components/Connections.tsx") as typeof import("../src/components/Connections")
   const emptyReturn = { result: null, error: null }
   const noop = () => {}
   const defaults = {
-    workspaceApps: true as boolean | ReadonlySet<"github" | "gitlab" | "slack" | "microsoft-teams" | "onepassword">, allowOnePassword: true, onSelect: noop, githubReturn: emptyReturn, onGitHubReturnHandled: noop,
+    workspaceApps: true, allowOnePassword: true, onSelect: noop, githubReturn: emptyReturn, onGitHubReturnHandled: noop,
     gitLabReturn: emptyReturn, slackError: null, onSlackReturnHandled: noop,
   }
   function document(props: Partial<React.ComponentProps<typeof Connections>> = {}) {
@@ -267,6 +302,10 @@ test("1Password is available only in the supported admin workspace view", async 
   }
   const overview = document()
   assert.ok(overview.querySelector('[aria-label="Workspace apps"] [aria-label="Configure 1Password"]'))
+  const mattermost = '[aria-label="Workspace apps"] [aria-label="Communication"] [aria-label="Configure Mattermost"]'
+  assert.ok(overview.querySelector(mattermost))
+  assert.ok(document({ workspaceApps: new Set(["mattermost"] as const) }).querySelector(mattermost))
+  assert.equal(document({ workspaceApps: false }).querySelector(mattermost), null)
   assert.equal(overview.querySelector('[aria-label="Your accounts"] [aria-label="Secrets managers"]'), null)
   const provider = { provider: "onepassword", workspace: true } as const
   const detail = document(provider)
@@ -288,7 +327,7 @@ test("1Password is available only in the supported admin workspace view", async 
   const scoped = document({ workspaceApps: new Set(["github"] as const) })
   const workspaceApps = scoped.querySelector('[aria-label="Workspace apps"]')
   assert.ok(workspaceApps?.querySelector('[aria-label="Configure GitHub"]'))
-  for (const name of ["GitLab", "Slack", "Microsoft Teams", "1Password"]) {
+  for (const name of ["GitLab", "Slack", "Microsoft Teams", "Mattermost", "1Password"]) {
     assert.equal(workspaceApps?.querySelector(`[aria-label="Configure ${name}"]`), null, name)
   }
   assert.equal(document({ workspaceApps: new Set(["github"] as const), provider: "onepassword", workspace: true })

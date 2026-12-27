@@ -11,17 +11,20 @@ import type pg from "pg"
 import { WebSocketServer, type WebSocket } from "ws"
 import type { ChatSessions } from "../agentchat/commands.js"
 import { AgentChatRegistry } from "../agentchat/registry.js"
+import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerAgentChatRoutes } from "../routes/agentchat.js"
+import { registerMattermostRoutes } from "../routes/mattermost.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
-import type { WorkspaceSessions } from "../workspace/messages.js"
+import { SecretBox, type WorkspaceSessions } from "../workspace/messages.js"
 import { MattermostApiError } from "./client.js"
 import { MattermostChat } from "./index.js"
 import type { Post } from "./messages.js"
+import { MattermostWorkspace } from "./settings.js"
 
 test("Mattermost is opt-in and configuration errors do not expose credentials", () => {
   assert.equal(loadConfig({}).mattermost, undefined)
@@ -92,7 +95,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     const path = url.pathname.replace(/^\/chat\/api\/v4/, "")
     requests.push(path)
     res.setHeader("Content-Type", "application/json")
-    if (req.headers.authorization !== "Bearer test-bot") return res.writeHead(401).end()
+    if (!["Bearer test-bot", "Bearer rotated-secret"].includes(req.headers.authorization ?? "")) return res.writeHead(401).end()
     const answer = (body: unknown) => res.end(JSON.stringify(body))
     if (path === "/files/f1/info") return answer({ id: "f1", post_id: "withfile", user_id: "u1", name: "note.txt", size: 4 })
     if (path === "/files/f1") return res.end("test")
@@ -147,7 +150,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   const socketActions: Array<{ action: string; data?: { parent_id?: string } }> = []
   wss.on("connection", (socket, req) => {
     socket.on("message", value => socketActions.push(JSON.parse(value.toString())))
-    if (req.headers.authorization !== "Bearer test-bot") return socket.close()
+    if (!["Bearer test-bot", "Bearer rotated-secret"].includes(req.headers.authorization ?? "")) return socket.close()
     sockets.push(socket)
     socket.send(JSON.stringify({ event: "posted", data: { post: post("early", "link", { channel_id: "dm" }) } }))
     socket.send(JSON.stringify({ event: "hello" }))
@@ -173,6 +176,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   })
   surfaces.register(chat)
   registerAgentChatRoutes(app, config, surfaces)
+  registerMattermostRoutes(app, { ...config, authMode: "dev" }, chat)
   surfaces.start()
   await until(() => requests.includes("/channels/dm/posts"), "initial history sync")
   const send = (value: unknown) => sockets.at(-1)!.send(JSON.stringify({ event: "posted", data: { post: value } }))
@@ -195,6 +199,103 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   }
   return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react }
 }
+
+test("Workspace bot settings require permission, verify before saving and never return credentials", async t => {
+  const { app, settings, store, chat, link, sockets } = await harness(t)
+  const url = "/api/admin/integrations/mattermost"
+  const request = (method: "GET" | "PUT" | "DELETE" | "POST", payload?: object, role: "admin" | "member" = "admin") => {
+    const user = { id: "member", subject: "member", teamId: "team", name: "Member", email: "member@example.test", role }
+    const authorization = `Bearer ${signSessionToken(user, config.sessionSecret)}`
+    return app.inject({ method, url: method === "POST" ? `${url}/test` : url, headers: { authorization }, ...(payload && { payload }) })
+  }
+  const input = { ...settings, revision: null, botToken: "rotated-secret" }
+  for (const method of ["GET", "PUT", "DELETE", "POST"] as const) {
+    assert.equal((await request(method, undefined, "member")).statusCode, 403)
+  }
+  const initial = await request("GET")
+  assert.deepEqual(initial.json(), { revision: null, deployment: true, fallback: true, baseUrl: settings.baseUrl, username: "moyai", state: "running" })
+  await link()
+  const installation = await chat.currentInstallation()
+  for (const change of [{ botToken: "bad-secret" }, { botToken: undefined }, { baseUrl: "http://chat.example" },
+    { baseUrl: "https://user:bad-secret@chat.example" }, { baseUrl: "https://chat.example/?token=bad-secret" }]) {
+    const rejected = await request("PUT", { ...input, ...change })
+    assert.equal(rejected.statusCode, 400)
+    assert.doesNotMatch(rejected.body, /secret|test-bot/)
+  }
+  assert.equal(await store.getGatewayGrant("mattermost:workspace"), null)
+  const saved = await request("PUT", input)
+  assert.equal(saved.statusCode, 200, saved.body)
+  const { revision, deployment } = saved.json()
+  assert.ok(revision)
+  assert.equal(deployment, false)
+  const encrypted = await store.getGatewayGrant("mattermost:workspace")
+  assert.ok(encrypted)
+  assert.doesNotMatch(saved.body + encrypted, /rotated-secret|test-bot/)
+  await until(() => sockets.length === 2, "new socket")
+  assert.equal(await chat.currentInstallation(), installation)
+  assert.equal((await app.inject({ method: "GET", url: "/api/integrations/mattermost" })).json().linked, true)
+  assert.equal((await request("POST")).json().username, "moyai")
+  assert.equal((await request("PUT", input)).statusCode, 409)
+  assert.equal((await request("DELETE", { revision: randomUUID() })).statusCode, 409)
+  assert.equal((await request("PUT", { ...input, revision, botToken: "invalid" })).statusCode, 400)
+  assert.equal((await request("GET")).json().revision, revision)
+  assert.equal((await request("DELETE", { revision })).json().deployment, true)
+  await until(() => sockets.length === 3, "restored deployment socket")
+  assert.equal(await chat.currentInstallation(), installation)
+  assert.equal(await store.getGatewayGrant("mattermost:workspace"), null)
+})
+
+test("Workspace credentials work without deployment settings and only the same bot keeps links", async t => {
+  const store = new MemoryStore()
+  const { sessionSecret } = config
+  const workspace = new MattermostWorkspace(store, new SecretBox(sessionSecret), sessionSecret)
+  const signal = new AbortController().signal
+  const input = { baseUrl: "https://chat.example/subpath/", botToken: "initial" }
+  let id = "bot"
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(url, "https://chat.example/subpath/api/v4/users/me")
+    assert.equal(options.redirect, "error")
+    return Response.json({ id, username: "moyai" })
+  })
+  assert.equal(await workspace.current(), undefined)
+  await workspace.save(null, input, signal)
+  const first = await workspace.current()
+  assert.ok(first?.revision && first.installation)
+  await workspace.save(first.revision, { ...input, botToken: "replacement" }, signal)
+  const rotated = await workspace.current()
+  assert.ok(rotated?.revision)
+  assert.notEqual(rotated.revision, first.revision)
+  assert.equal(rotated.installation, first.installation)
+  id = "other"
+  await assert.rejects(workspace.verify(rotated, signal), /Could not verify/)
+  await workspace.save(rotated.revision, { ...input, botToken: "different" }, signal)
+  const changed = await workspace.current()
+  assert.ok(changed?.revision)
+  assert.notEqual(changed.installation, first.installation)
+  const wrongKey = new MattermostWorkspace(store, new SecretBox("different"), sessionSecret, input)
+  await assert.rejects(wrongKey.current(), /Could not decrypt/)
+  await workspace.save(changed.revision, null, signal)
+  assert.equal(await workspace.current(), undefined)
+})
+
+test("A replica without deployment credentials picks up saved settings and stops on disconnect", async t => {
+  const { store, sessions, chat, settings, sockets } = await harness(t)
+  const replica = new MattermostChat(undefined, store, config, sessions)
+  t.after(() => replica.close())
+  assert.equal((await replica.status()).state, "disconnected")
+  await assert.rejects(replica.status(true), /Connect Mattermost first/)
+  const { revision } = await chat.save(null, settings)
+  assert.ok(revision)
+  await chat.close()
+  const before = sockets.length
+  const restored = await replica.status()
+  assert.equal(restored.revision, revision)
+  assert.equal(restored.fallback, false)
+  await until(() => sockets.length > before, "saved bot resumed")
+  assert.equal((await replica.status(true)).username, "moyai")
+  assert.equal((await replica.save(revision, null)).state, "disconnected")
+  assert.equal(await replica.currentInstallation(), undefined)
+})
 
 test("link and unlink via socket DMs without an inbound HTTP hook", async t => {
   const disabled = Fastify()
@@ -324,6 +425,8 @@ test("only the advisory lock holder opens a socket, and losing it stops the rece
   assert.deepEqual(releases, [false])
   assert.equal(sockets.length, 1)
   assert.equal(await follower.currentInstallation(), await chat.currentInstallation())
+  assert.equal((await follower.status(true)).state, "standby")
+  assert.equal((await chat.status()).state, "running")
   connections[0].emit("error", new Error("lost"))
   await until(() => sockets[0].readyState === sockets[0].CLOSED && releases.length === 2, "lease loss")
   assert.deepEqual(releases, [false, true])

@@ -49,7 +49,6 @@ export type WorkspaceApps = boolean | ReadonlySet<ConnectionProvider>
 
 /** Whether `apps` covers `provider`, or any workspace app when no provider is given. */
 export function canManageWorkspaceApp(apps: WorkspaceApps, provider?: ConnectionProvider): boolean {
-  if (provider === "mattermost") return false
   if (typeof apps === "boolean") return apps
   return provider ? apps.has(provider) : apps.size > 0
 }

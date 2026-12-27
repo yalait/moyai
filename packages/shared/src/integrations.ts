@@ -268,6 +268,17 @@ export const LiveSessionWakeSchema = z.object({
 })
 export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
 
+/** Workspace connection only. Bot tokens are write-only. */
+export interface MattermostStatus {
+  revision: string | null
+  /** Whether deployment credentials are currently active, or would be used after removing the override. */
+  deployment: boolean
+  fallback: boolean
+  baseUrl?: string
+  username?: string
+  state: "disconnected" | "connecting" | "running" | "standby" | "unavailable"
+}
+
 /** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */
 export interface TeamsStatus {
   /** The saved credentials' revision; null while nothing is saved in Moyai. */

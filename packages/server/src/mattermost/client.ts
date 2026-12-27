@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { channelType, id, postSchema, type Bot } from "./messages.js"
+import type { ConnectionSettings } from "./settings.js"
 
 export type MattermostSettings = NonNullable<AppConfig["mattermost"]>
 const channel = z.object({ id, type: channelType })
@@ -16,7 +17,7 @@ export class MattermostApiError extends Error {
 }
 
 export class MattermostClient {
-  constructor(private readonly settings: MattermostSettings) {}
+  constructor(private readonly settings: ConnectionSettings) {}
 
   private async request<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal,
     body?: unknown, method: "GET" | "POST" | "PUT" | "DELETE" = body === undefined ? "GET" : "POST"): Promise<T> {
@@ -43,7 +44,9 @@ export class MattermostClient {
 
   async identify(signal: AbortSignal): Promise<Bot> {
     const user = await this.request("/users/me", z.object({ id, username: z.string().min(1) }), signal)
-    const installation = createHash("sha256").update(`${this.settings.baseUrl}\n${user.id}`).digest("hex")
+    if (this.settings.botId && this.settings.botId !== user.id) throw new MattermostApiError(401, "Bot identity changed")
+    const installation = this.settings.installation ??
+      createHash("sha256").update(`${this.settings.baseUrl}\n${user.id}`).digest("hex")
     return { ...user, installation }
   }
 
