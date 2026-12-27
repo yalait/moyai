@@ -70,8 +70,10 @@ import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { AgentChatRegistry } from "./agentchat/registry.js"
+import type { AgentChatDeps } from "./agentchat/surface.js"
 import { isChatSurfaceId } from "./agentchat/types.js"
 import { registerAgentChatRoutes } from "./routes/agentchat.js"
+import { MattermostChat } from "./mattermost/index.js"
 import { TeamsChat } from "./teams/index.js"
 import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
@@ -399,15 +401,18 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
   }
   // Every chat surface starts and stops through the AgentChat registry.
-  // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
   if (slack) chats.register(slack)
+  const chatDeps: AgentChatDeps = {
+    login: slackLogin?.senderLogin,
+    isActive: accounts && (id => accounts.isActive(id)),
+    listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+  }
+  if (config.mattermost) {
+    chats.register(new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool))
+  }
   // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
   const teams = config.databaseUrl
-    ? new TeamsChat(config.teams, store, config, orchestrator, {
-      login: slackLogin?.senderLogin,
-      isActive: accounts && (id => accounts.isActive(id)),
-      listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
-    })
+    ? new TeamsChat(config.teams, store, config, orchestrator, chatDeps)
     : undefined
   if (teams) chats.register(teams)
   registerTeamsRoutes(app, config, teams)

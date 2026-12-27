@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronRight, Github, Gitlab, Slack } from "lucide-react"
+import { ChevronRight, Github, Gitlab, MessagesSquare, Slack } from "lucide-react"
 import type { ConnectionProvider } from "../appRoute"
 import { OnePasswordLogo } from "./OnePasswordLogo"
 
@@ -8,6 +8,7 @@ export const connectionNames: Record<ConnectionProvider, string> = {
   gitlab: "GitLab",
   slack: "Slack",
   "microsoft-teams": "Microsoft Teams",
+  mattermost: "Mattermost",
   onepassword: "1Password",
 }
 
@@ -22,7 +23,7 @@ const statusLabels: Record<ConnectionStatus, string> = {
 
 const groups = [
   { title: "Git providers", providers: ["github", "gitlab"] },
-  { title: "Communication", providers: ["slack", "microsoft-teams"] },
+  { title: "Communication", providers: ["slack", "microsoft-teams", "mattermost"] },
   { title: "Secrets managers", providers: ["onepassword"] },
 ] as const
 
@@ -37,7 +38,7 @@ export function ConnectionOverview({ statuses, onePassword, onSelect, TeamsIcon,
   nested?: boolean
 }) {
   const id = React.useId()
-  const icons = { github: Github, gitlab: Gitlab, slack: Slack, "microsoft-teams": TeamsIcon, onepassword: OnePasswordLogo }
+  const icons = { github: Github, gitlab: Gitlab, slack: Slack, "microsoft-teams": TeamsIcon, mattermost: MessagesSquare, onepassword: OnePasswordLogo }
   const Heading = nested ? "h3" : "h2"
   return groups.filter(({ title }) => title !== "Secrets managers" || onePassword).map(({ title, providers }) => ({
     title, providers: providers.filter(provider => !visible || visible(provider)),

@@ -6,7 +6,7 @@ const settingsSections = [
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
-const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
+const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "mattermost", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
 export type PeopleAccessTab = typeof peopleAccessTabs[number]
@@ -49,6 +49,7 @@ export type WorkspaceApps = boolean | ReadonlySet<ConnectionProvider>
 
 /** Whether `apps` covers `provider`, or any workspace app when no provider is given. */
 export function canManageWorkspaceApp(apps: WorkspaceApps, provider?: ConnectionProvider): boolean {
+  if (provider === "mattermost") return false
   if (typeof apps === "boolean") return apps
   return provider ? apps.has(provider) : apps.size > 0
 }

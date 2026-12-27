@@ -148,6 +148,20 @@ class EchoSurface extends AgentChatSurface {
   }
 }
 
+test("a socket surface can link an account without exposing a message webhook", async t => {
+  class SocketEcho extends EchoSurface {
+    override get receivesWebhooks() { return false }
+    override get supportsAccountLinking() { return true }
+  }
+  const surfaces = new AgentChatRegistry()
+  surfaces.register(new SocketEcho(new MemoryStore()))
+  const app = Fastify()
+  registerAgentChatRoutes(app, slackConfig as never, surfaces)
+  t.after(async () => { await app.close(); await surfaces.close() })
+  assert.equal((await app.inject({ method: "POST", url: "/hooks/echo/messages" })).statusCode, 404)
+  assert.equal(app.hasRoute({ method: "POST", url: "/api/integrations/echo/link" }), true)
+})
+
 test("a surface that fills in the hooks gets the shared webhook, linking and replies", async t => {
   const store = new MemoryStore()
   const echo = new EchoSurface(store)

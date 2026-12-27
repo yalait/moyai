@@ -8,7 +8,7 @@ import type { ChatSignInSurface } from "../sessionRoute"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
-const chatNames: Record<ChatSignInSurface, string> = { slack: "Slack", teams: "Microsoft Teams" }
+const chatNames: Record<ChatSignInSurface, string> = { slack: "Slack", teams: "Microsoft Teams", mattermost: "Mattermost" }
 
 /** Confirms a "sign in to Moyai again" prompt from Slack or another chat app. */
 export function SlackSignIn({ token, account, onDone, surface = "slack" }: {

@@ -294,6 +294,20 @@ spec:
                   name: {{ .Values.github.userAppExistingSecret | quote }}
                   key: GITHUB_USER_APP_CLIENT_SECRET
             {{- end }}
+            {{- with .Values.mattermost }}
+            {{- if or .baseUrl .existingSecret }}
+            {{- if not (and $.Values.database.existingSecret $.Values.auth.sessionSecretExistingSecret) }}
+            {{- fail "Mattermost requires database.existingSecret and auth.sessionSecretExistingSecret" }}
+            {{- end }}
+            - name: MATTERMOST_URL
+              value: {{ required "mattermost.baseUrl is required" .baseUrl | trimSuffix "/" | quote }}
+            - name: MATTERMOST_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "mattermost.existingSecret is required" .existingSecret | quote }}
+                  key: MATTERMOST_BOT_TOKEN
+            {{- end }}
+            {{- end }}
             {{- if .Values.hooks.slackSigningSecretExistingSecret }}
             - name: SLACK_SIGNING_SECRET
               valueFrom:

@@ -24,8 +24,8 @@ const isJsonObject = (body: string) => {
 const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).strict()
 
 /**
- * Shared routes for every webhook surface (one that implements `verifyRequest`
- * and `parseRequest`). Slack keeps its own routes for OAuth and interactions.
+ * A socket surface can opt into account linking without an HTTP inbox.
+ * Slack keeps its own routes for OAuth and interactions.
  *
  * - `POST /hooks/<id>/messages`: the platform webhook, authenticated by the surface.
  * - `GET  /api/integrations/<id>`: whether the signed-in user is linked.
@@ -35,7 +35,6 @@ const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).stric
  */
 export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig, surfaces: AgentChatRegistry) {
   for (const surface of surfaces.list()) {
-    if (!surface.receivesWebhooks) continue
     const { id, displayName } = surface
     // Read per request: an admin can connect or disconnect the bot while the server runs.
     const installation = async () => {
@@ -45,7 +44,7 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
     }
 
     // The platform authenticates with its own credentials, so the webhook skips user auth.
-    app.register(async hooks => {
+    if (surface.receivesWebhooks) app.register(async hooks => {
       // Keep the received bytes: a surface may verify a signature over the raw body.
       hooks.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => done(null, body))
       hooks.post(`/hooks/${id}/messages`, { bodyLimit: 262_144 }, async (request, reply) => {
@@ -56,6 +55,7 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
       })
     })
 
+    if (!surface.supportsAccountLinking) continue
     app.register(async routes => {
       routes.setErrorHandler((error, _request, reply) => {
         if (error instanceof WorkspaceError || error instanceof SignInRequired) return reply.code(error.statusCode).send({ error: error.message })

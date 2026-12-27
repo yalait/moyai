@@ -27,7 +27,7 @@ export function buildSessionUrl(currentHref: string, sessionId: string | null): 
 const SLACK_RETURN_KEY = "moyai:slack-return"
 
 /** Chat apps whose "sign in to Moyai again" prompts open `#<surface>_sign_in=<token>`. */
-export const CHAT_SIGN_IN_SURFACES = ["slack", "teams"] as const
+export const CHAT_SIGN_IN_SURFACES = ["slack", "teams", "mattermost"] as const
 export type ChatSignInSurface = typeof CHAT_SIGN_IN_SURFACES[number]
 
 export function parseSlackReturn(fragment: string): { signIn: boolean; token: string; surface: ChatSignInSurface } | null {

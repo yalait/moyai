@@ -151,7 +151,7 @@ test("1Password can cancel Replace and Disconnect without changing the vaults", 
 
 test("Connections groups providers and renders each connection status beside Configure", () => {
   const html = renderToStaticMarkup(React.createElement(ConnectionOverview, {
-    statuses: { github: "connected", gitlab: "disconnected", slack: "loading", "microsoft-teams": "unavailable" },
+    statuses: { github: "connected", gitlab: "disconnected", slack: "loading", "microsoft-teams": "unavailable", mattermost: "connected" },
     onSelect: () => {},
     TeamsIcon: () => React.createElement("svg"),
   }))
@@ -159,7 +159,7 @@ test("Connections groups providers and renders each connection status beside Con
   try {
     for (const [group, rows] of [
       ["Git providers", [["GitHub", "Connected"], ["GitLab", "Not connected"]]],
-      ["Communication", [["Slack", "Checking connection…"], ["Microsoft Teams", "Status unavailable"]]],
+      ["Communication", [["Slack", "Checking connection…"], ["Microsoft Teams", "Status unavailable"], ["Mattermost", "Connected"]]],
     ] as const) {
       const buttons = window.document.querySelectorAll(`section[aria-label="${group}"] button`)
       assert.equal(buttons.length, rows.length)
@@ -178,7 +178,7 @@ test("Connections renders a monochrome Microsoft Teams mark beside the provider 
   t.after(() => server.close())
   const { TeamsLogo } = await server.ssrLoadModule("/components/TeamsSetup.tsx") as typeof import("../src/components/TeamsSetup")
   const html = renderToStaticMarkup(React.createElement(ConnectionOverview, {
-    statuses: { github: "loading", gitlab: "loading", slack: "loading", "microsoft-teams": "loading" },
+    statuses: { github: "loading", gitlab: "loading", slack: "loading", "microsoft-teams": "loading", mattermost: "loading" },
     onSelect: () => {},
     TeamsIcon: TeamsLogo,
   }))
@@ -202,7 +202,7 @@ test("1Password shows a monochrome mark, vault count, and Configure action", () 
     ["unavailable", undefined, "Status unavailable"],
   ] as const) {
     const html = renderToStaticMarkup(React.createElement(ConnectionOverview, {
-      statuses: { github: "loading", gitlab: "loading", slack: "loading", "microsoft-teams": "loading" },
+      statuses: { github: "loading", gitlab: "loading", slack: "loading", "microsoft-teams": "loading", mattermost: "loading" },
       onePassword: { status, vaultCount },
       onSelect: () => {},
       TeamsIcon: () => React.createElement("svg"),

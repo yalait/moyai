@@ -172,6 +172,7 @@ const ConfigSchema = z.object({
     clientSecret: z.string().min(1),
     signingSecret: z.string().min(1),
   }).optional(),
+  mattermost: z.object({ baseUrl: z.string().url(), botToken: z.string().min(1) }).optional(),
   /** Microsoft Teams bot (Azure Bot registration). Off unless both ID and password are set. */
   teams: z.object({
     appId: z.string().min(1),
@@ -247,6 +248,21 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
   }
 }
 
+function mattermostConfig(env: NodeJS.ProcessEnv): AppConfig["mattermost"] {
+  const address = env.MATTERMOST_URL?.trim()
+  const botToken = env.MATTERMOST_BOT_TOKEN?.trim()
+  if (!address && !botToken) return
+  if (!address || !botToken) throw new Error("Set both MATTERMOST_URL and MATTERMOST_BOT_TOKEN")
+  if (!env.DATABASE_URL?.trim()) throw new Error("Mattermost requires DATABASE_URL")
+  const url = URL.parse(address)
+  const local = url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  if (!url || url.username || url.password || /[?#]/.test(address)
+    || !(url.protocol === "https:" || (local && url.protocol === "http:"))) {
+    throw new Error("MATTERMOST_URL must be an HTTPS server URL without credentials, query or fragment")
+  }
+  return { baseUrl: url.href.replace(/\/+$/, ""), botToken }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
@@ -314,6 +330,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
       : undefined,
+    mattermost: mattermostConfig(env),
     teams: env.TEAMS_APP_ID?.trim() && env.TEAMS_APP_PASSWORD
       ? {
         appId: env.TEAMS_APP_ID.trim(), appPassword: env.TEAMS_APP_PASSWORD,

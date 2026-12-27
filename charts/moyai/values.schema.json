@@ -29,6 +29,14 @@
         "advertisedBaseUrl": { "type": "string" }
       }
     },
+    "mattermost": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseUrl": { "type": "string" },
+        "existingSecret": { "type": "string" }
+      }
+    },
     "database": {
       "type": "object",
       "properties": {

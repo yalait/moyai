@@ -30,6 +30,19 @@ it("references chart-wide registry pull secrets in the server pod spec only when
   assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
 })
 
+it("configures Mattermost only with a server URL and an existing token Secret", () => {
+  assert.doesNotMatch(renderDeployment([]), /MATTERMOST_/)
+  const base = ["auth.mode=accounts", "database.existingSecret=db", "auth.sessionSecretExistingSecret=auth"]
+  const url = "mattermost.baseUrl=https://chat.example.test/"
+  const secret = "mattermost.existingSecret=bot-secret"
+  assert.throws(() => renderDeployment([...base, url]), /mattermost.existingSecret is required/)
+  assert.throws(() => renderDeployment([...base, secret]), /mattermost.baseUrl is required/)
+  assert.throws(() => renderDeployment([url, secret]), /Mattermost requires database.existingSecret/)
+  const deployment = renderDeployment([...base, url, secret])
+  assert.match(deployment, /name: MATTERMOST_URL\n\s+value: "https:\/\/chat\.example\.test"/)
+  assert.match(deployment, /name: MATTERMOST_BOT_TOKEN\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "bot-secret"\n\s+key: MATTERMOST_BOT_TOKEN/)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)

@@ -1,0 +1,84 @@
+import { createHash } from "node:crypto"
+import { z } from "zod"
+import type { AppConfig } from "../config.js"
+import { channelType, id, postSchema, type Bot } from "./messages.js"
+
+export type MattermostSettings = NonNullable<AppConfig["mattermost"]>
+const channel = z.object({ id, type: channelType })
+const page = z.object({ posts: z.record(postSchema) })
+const segment = (value: string) => encodeURIComponent(id.parse(value))
+
+export class MattermostApiError extends Error {
+  constructor(readonly status: number, operation: string, readonly retryAfterMs?: number) {
+    super(`Mattermost ${operation} failed (${status})`)
+  }
+}
+
+export class MattermostClient {
+  constructor(private readonly settings: MattermostSettings) {}
+
+  private async request<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal,
+    body?: unknown, method: "GET" | "POST" | "PUT" = body === undefined ? "GET" : "POST"): Promise<T> {
+    const operation = `${method} ${path.split("/")[1]}`
+    try {
+      const res = await fetch(`${this.settings.baseUrl}/api/v4${path}`, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), method, redirect: "error",
+        headers: { Authorization: `Bearer ${this.settings.botToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) {
+        const after = res.headers.get("retry-after")
+        const delay = after && /^\d{1,8}$/.test(after) ? Number(after) * 1000 : undefined
+        await res.body?.cancel()
+        throw new MattermostApiError(res.status, operation, delay)
+      }
+      return schema.parse(await res.json())
+    } catch (error) {
+      if (error instanceof MattermostApiError) throw error
+      // Network failures and malformed success responses are uncertain writes.
+      throw new MattermostApiError(0, operation)
+    }
+  }
+
+  async identify(signal: AbortSignal): Promise<Bot> {
+    const user = await this.request("/users/me", z.object({ id, username: z.string().min(1) }), signal)
+    const installation = createHash("sha256").update(`${this.settings.baseUrl}\n${user.id}`).digest("hex")
+    return { ...user, installation }
+  }
+
+  channels(botId: string, signal: AbortSignal) {
+    return this.request(`/users/${segment(botId)}/channels`, z.array(channel), signal)
+  }
+
+  async channelType(channelId: string, signal: AbortSignal) {
+    const result = await this.request(`/channels/${segment(channelId)}`, channel, signal)
+    if (result.id !== channelId) throw new MattermostApiError(0, "channel")
+    return result.type
+  }
+
+  async isMember(channelId: string, userId: string, signal: AbortSignal) {
+    try {
+      const member = await this.request(`/channels/${segment(channelId)}/members/${segment(userId)}`,
+        z.object({ channel_id: id, user_id: id }), signal)
+      return member.channel_id === channelId && member.user_id === userId
+    } catch { return false }
+  }
+
+  post(postId: string, signal: AbortSignal) {
+    return this.request(`/posts/${segment(postId)}`, postSchema, signal)
+  }
+
+  async posts(channelId: string, since: number, signal: AbortSignal) {
+    const result = await this.request(`/channels/${segment(channelId)}/posts?since=${Math.max(0, since - 1)}`, page, signal)
+    return Object.values(result.posts).filter(post => post.channel_id === channelId && post.create_at >= since)
+      .sort((a, b) => a.create_at - b.create_at || a.id.localeCompare(b.id))
+  }
+
+  send(channelId: string, thread: string | undefined, message: string, signal: AbortSignal) {
+    return this.request("/posts", z.object({ id }), signal, { channel_id: channelId, root_id: thread, message })
+  }
+
+  async edit(postId: string, message: string, signal: AbortSignal) {
+    await this.request(`/posts/${segment(postId)}/patch`, z.object({ id }), signal, { message }, "PUT")
+  }
+}

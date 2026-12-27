@@ -72,6 +72,7 @@ test("a Slack link stays in the tab through reloads and failed sign-ins until it
   assert.deepEqual(readSlackReturn("unrelated=1", storage), { signIn: false, token: "payload.signature", surface: "slack" })
   // Other chat apps' sign-in prompts open the same page for their own surface.
   assert.deepEqual(readSlackReturn("teams_sign_in=teams-token", storage), { signIn: true, token: "teams-token", surface: "teams" })
+  assert.deepEqual(readSlackReturn("mattermost_sign_in=abc", storage), { signIn: true, token: "abc", surface: "mattermost" })
   clearSlackReturn(storage)
   assert.equal(readSlackReturn("", storage), null)
   const blocked = () => { throw new Error("Storage is blocked") }

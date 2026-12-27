@@ -167,6 +167,10 @@ export abstract class AgentChatSurface {
     return !!(this.verifyRequest && this.parseRequest)
   }
 
+  get supportsAccountLinking(): boolean {
+    return this.receivesWebhooks
+  }
+
   /** Handles one webhook POST. Turns keep running after the fast acknowledgement. */
   async receive(request: RawRequest): Promise<RawResponse> {
     if (!this.verifyRequest || !this.parseRequest) return { status: 404, body: { error: `${this.displayName} does not take webhooks.` } }

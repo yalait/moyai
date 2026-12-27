@@ -427,14 +427,22 @@ export function SessionView({
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
   const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
-  const startedInTeams = timeline.items.some(item => item.kind === "message"
-    && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
-  const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
-  const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
+  let chatSurface: "teams" | "mattermost" | undefined
+  for (const item of timeline.items) {
+    if (item.kind !== "message") continue
+    const kind = (item.event.payload.source as { kind?: string } | undefined)?.kind
+    if (kind === "teams" || kind === "mattermost") {
+      chatSurface = kind
+      break
+    }
+  }
+  const sharedInChat = useChatSharing(chatSurface ?? "teams", chatSurface && !slackDestination ? session?.id : undefined)
+  const chatName = chatSurface === "mattermost" ? "Mattermost" : "Teams"
+  const chatDestination = slackDestination ?? (sharedInChat && chatSurface ? `the ${chatName} conversation` : undefined)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
-    {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
+    {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInChat) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
     <form className="composer" data-rest={phone && session && !composing && !prompt && !uploads.hasFiles || undefined}
