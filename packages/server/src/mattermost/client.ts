@@ -90,10 +90,22 @@ export class MattermostClient {
       .sort((a, b) => a.create_at - b.create_at || a.id.localeCompare(b.id))
   }
 
-  async canPostTo(channelId: string, userId: string, signal: AbortSignal) {
-    const type = await this.channelType(channelId, signal)
-    return (type === "O" || type === "P") && await this.isMember(channelId, userId, signal)
-      && await this.isMember(channelId, (await this.identify(signal)).id, signal)
+  async postAccess(channelId: string, userId: string, signal: AbortSignal): Promise<"allowed" | "unavailable" | "bot_not_in_channel"> {
+    // Don't reveal whether a destination exists until the requester is a verified member.
+    try {
+      const type = await this.channelType(channelId, signal)
+      if ((type !== "O" && type !== "P") || !await this.checkMember(channelId, userId, signal)) return "unavailable"
+    } catch (error) {
+      if (error instanceof MattermostApiError && [403, 404].includes(error.status)) return "unavailable"
+      throw error
+    }
+    const bot = await this.identify(signal)
+    try {
+      return await this.checkMember(channelId, bot.id, signal) ? "allowed" : "unavailable"
+    } catch (error) {
+      if (error instanceof MattermostApiError && error.status === 404) return "bot_not_in_channel"
+      throw error
+    }
   }
 
   async channelType(channelId: string, signal: AbortSignal) {
@@ -108,12 +120,14 @@ export class MattermostClient {
     return user.username.toLowerCase() === username.toLowerCase() ? user.id : undefined
   }
 
-  async isMember(channelId: string, userId: string, signal: AbortSignal) {
-    try {
-      const member = await this.request(`/channels/${segment(channelId)}/members/${segment(userId)}`,
-        z.object({ channel_id: id, user_id: id }), signal)
-      return member.channel_id === channelId && member.user_id === userId
-    } catch { return false }
+  private async checkMember(channelId: string, userId: string, signal: AbortSignal) {
+    const member = await this.request(`/channels/${segment(channelId)}/members/${segment(userId)}`,
+      z.object({ channel_id: id, user_id: id }), signal)
+    return member.channel_id === channelId && member.user_id === userId
+  }
+
+  isMember(channelId: string, userId: string, signal: AbortSignal) {
+    return this.checkMember(channelId, userId, signal).catch(() => false)
   }
 
   post(postId: string, signal: AbortSignal) {
@@ -172,5 +186,9 @@ export class MattermostClient {
 
   async edit(postId: string, message: string, signal: AbortSignal) {
     await this.request(`/posts/${segment(postId)}/patch`, z.object({ id }), signal, { message }, "PUT")
+  }
+
+  async removePost(postId: string, signal: AbortSignal) {
+    await this.request(`/posts/${segment(postId)}`, z.unknown(), signal, undefined, "DELETE")
   }
 }

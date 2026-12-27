@@ -61,6 +61,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   const orchestrator = new SessionOrchestrator(config, store, createSandboxProvider(config),
     createCheckpointStorage(config), new LiteLLMGateway(config))
   const starts: Parameters<WorkspaceSessions["startTurn"]>[0][] = []
+  const responses: string[] = []
   const sessions: ChatSessions = {
     switchHarness: orchestrator.switchHarness.bind(orchestrator),
     createSession: orchestrator.createSession.bind(orchestrator),
@@ -81,7 +82,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
         await store.appendEvent(params.sessionId, run.id, "user_message", { text: params.prompt, source: params.message.source })
       }
       await params.onQueued?.(store, run.id, 0)
-      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: `answer ${starts.length}` })
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: responses.shift() ?? `answer ${starts.length}` })
       return { run, deduplicated: false }
     },
   }
@@ -197,7 +198,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react }
+  return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react, responses }
 }
 
 test("Workspace bot settings require permission, verify before saving and never return credentials", async t => {
@@ -541,15 +542,32 @@ test("a first mention in an existing channel thread adds only earlier, visible, 
   assert.equal(h.requests.filter(p => p.endsWith("/thread")).length, 1)
 })
 
-test("slow turns show only the bot's current activity on the prompt, not the thread root", async t => {
+test("long Markdown answers stay in one DM thread, in order and without truncation", async t => {
+  const h = await harness(t)
+  await h.link()
+  const table = "| Column | Value |\n| --- | --- |\n| a | b |"
+  const answer = `${table}\n\n${"a".repeat(17_000)} end`
+  h.responses.push(answer)
+  h.send(post("long", "details", { channel_id: "dm" }))
+  await until(() => h.sent.at(-1)?.message.endsWith(" end") === true, "last chunk")
+  const parts = h.sent.slice(1)
+  assert.ok(parts.length > 1)
+  assert.ok(parts.every(p => p.channel_id === "dm" && p.root_id === "long" && p.message.length <= 15_000))
+  assert.ok(parts[0].message.startsWith(table))
+  assert.equal(parts.map(p => p.message).join("").replace(/\s/g, ""), answer.replace(/\s/g, ""))
+})
+
+test("long turns edit a single status into the reply, keeping reactions on the prompt", async t => {
   const h = await harness(t)
   await h.link()
   const watch = h.sessions.watchEvents
   let tool: (() => void) | undefined
+  let writing: (() => void) | undefined
   let complete: (() => void) | undefined
   h.sessions.watchEvents = (id, cursor, receive, fail) => watch(id, cursor, event => {
     if (event.kind !== "assistant_message") return receive(event)
     tool = () => receive({ ...event, kind: "tool_call", payload: { name: "private-tool" } })
+    writing = () => receive({ ...event, kind: "assistant_delta", payload: { text: "private draft" } })
     complete = () => receive(event)
   }, fail)
   const other = { user_id: "u2", post_id: "slow", emoji_name: "wrench" }
@@ -562,12 +580,18 @@ test("slow turns show only the bot's current activity on the prompt, not the thr
   tool!()
   await until(() => active().some(r => r.emoji_name === "wrench"), "tool")
   assert.deepEqual(active(), [{ user_id: "bot", post_id: "slow", emoji_name: "wrench" }])
-  assert.equal(h.sent.length, 1) // only the account link
+  assert.equal(h.sent.length, 1) // short turns still have no extra notifications
+  await until(() => h.sent.length === 2, "thread status")
+  assert.equal(h.sent[1].message, "Using tools…")
+  writing!()
+  await until(() => h.edits.includes("Writing response…"), "writing status")
   complete!()
-  await until(() => h.sent.length === 2 && active().length === 0, "answer and clear")
+  await until(() => h.edits.at(-1) === "answer 1" && active().length === 0, "answer and clear")
+  assert.equal(h.sent.length, 2)
+  assert.equal(h.requests.filter(p => p === "/posts/out2/patch").length, 2)
   assert.deepEqual(h.reactions, [other])
   assert.equal(h.sent[1].root_id, "root")
-  assert.equal(h.requests.filter(path => path === "/reactions").length, 2)
+  assert.equal(h.requests.filter(path => path === "/reactions").length, 3) // working → tool → writing
 })
 
 test("DM replies follow the originating post or existing root without forking the session", async t => {

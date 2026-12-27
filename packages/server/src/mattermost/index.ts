@@ -13,6 +13,7 @@ import { MattermostReceiver } from "./receiver.js"
 import { isSessionPicker, MattermostPickers } from "./pickers.js"
 import { postProgress } from "./progress.js"
 import { MattermostWorkspace, type ConnectionSettings } from "./settings.js"
+import { splitMarkdown } from "./markdown.js"
 
 function render(ref: ConversationRef, reply: AgentChatReply) {
   const card = reply.card
@@ -29,6 +30,7 @@ interface Connection {
   receiver: MattermostReceiver
   pickers: MattermostPickers
   tools: MattermostTools
+  progress: WeakMap<ConversationRef, ReturnType<typeof postProgress>>
   running: Promise<void>
 }
 
@@ -69,11 +71,14 @@ export class MattermostChat extends AgentChatSurface {
         } }
       },
     }))
+    // The inbound ref is passed through AgentChat unchanged, even for two turns in the same thread.
+    const progress = new WeakMap<ConversationRef, ReturnType<typeof postProgress>>()
     const receiver: MattermostReceiver = new MattermostReceiver(settings, client, store, pool, async message => {
       if (message.text) {
         const bot = receiver.bot
         const activity = bot?.installation === message.ref.installation
-          ? postProgress(client, message.id, bot.id, signal) : undefined
+          ? postProgress(client, message.id, bot.id, signal, message.ref) : undefined
+        if (activity) progress.set(message.ref, activity)
         try {
           return await this.handleMessage(message, {
             route: sender => routing.route(message, sender),
@@ -86,6 +91,7 @@ export class MattermostChat extends AgentChatSurface {
             isCurrentInstallation: async () => !signal.aborted && message.ref.installation === await this.currentInstallation(),
           })
         } finally {
+          progress.delete(message.ref)
           await activity?.finish()
         }
       }
@@ -93,7 +99,7 @@ export class MattermostChat extends AgentChatSurface {
         "Send a text question, attach a file, or send `!help`.")
     }, pickers)
     const running = receiver.run(signal).catch(() => console.warn("Mattermost receiver stopped"))
-    return { settings, controller, client, receiver, tools, pickers, running }
+    return { settings, controller, client, receiver, tools, pickers, progress, running }
   }
 
   // Never retarget a running request or tool to a replacement bot. Each revision owns
@@ -214,6 +220,19 @@ export class MattermostChat extends AgentChatSurface {
       && active.client.isMember(ref.conversation, senderId, active.controller.signal)
   }
 
+  protected override async deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply,
+    beforeSend?: () => Promise<void>): Promise<AgentChatReceipt> {
+    const value = typeof reply === "string" ? { text: reply } : reply
+    if (value.card || value.upload) return super.deliverReply(key, ref, reply, beforeSend)
+    const [first, ...rest] = splitMarkdown(value.text)
+    // Each part has its own claim and access check. Never resend an earlier part on retry.
+    const receipt = await super.deliverReply(key, ref, first, beforeSend)
+    for (const [index, part] of rest.entries()) {
+      await super.deliverReply(`${key}:part:${index + 2}`, ref, part, beforeSend)
+    }
+    return receipt
+  }
+
   async sendReply(ref: ConversationRef, reply: AgentChatReply): Promise<AgentChatReceipt> {
     await this.refresh()
     const active = this.active
@@ -222,7 +241,9 @@ export class MattermostChat extends AgentChatSurface {
     if (reply.upload && !ref.direct) throw new Error("Files can only be retrieved in DMs")
     const files = reply.upload ? [await sendFile(client, this.store, ref.conversation, reply.upload, signal)] : undefined
     const root = ref.direct ? ref.replyRoot : ref.thread
-    const sent = await client.send(ref.conversation, root, render(ref, reply), signal, files)
+    const text = render(ref, reply)
+    const replaced = !files && await active.progress.get(ref)?.replace(text)
+    const sent = replaced ? { id: replaced } : await client.send(ref.conversation, root, text, signal, files)
     const bot = receiver.bot
     if (isSessionPicker(reply.card) && bot?.installation === ref.installation) {
       pickers.open(sent.id, ref, reply.card, bot, signal)
