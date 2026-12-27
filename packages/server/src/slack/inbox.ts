@@ -1,21 +1,15 @@
 import { randomUUID } from "node:crypto"
 import { SpanStatusCode } from "@opentelemetry/api"
+import type { SessionCommand } from "../agentchat/commands.js"
 import type { Store } from "../db/store.js"
 import { withSpan } from "../telemetry.js"
 import type { ProfileLink, SecretBox, WorkspaceContext } from "../workspace/messages.js"
 import { slackDecision, type SlackEventTelemetry } from "./telemetry.js"
 
 export type SlackCommand =
+  | SessionCommand
   | { action: "allow" | "revoke"; target: string }
-  | { action: "model"; modelId?: string }
-  | { action: "agent"; harnessId?: string; modelId?: string }
-  | { action: "effort"; effort?: string }
-  | { action: "feedback"; expectations: string }
-  | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
-  | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
-  | { action: "pin"; pinned: boolean }
   | { action: "sleep" }
-  | { action: "help" }
 
 export interface SlackRequest {
   managedBotId?: string
