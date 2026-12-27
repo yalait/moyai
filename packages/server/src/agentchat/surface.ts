@@ -3,9 +3,11 @@ import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { PostHogFeedback } from "../posthog-feedback.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import {
-  SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
+  SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceContext, type WorkspaceSessions,
 } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
@@ -25,6 +27,8 @@ export interface AgentChatDeps {
   login?: SenderLogin
   isActive?: (directoryId: string) => Promise<boolean>
   listModels?: ModelCatalog
+  listEfforts?: LiteLLMGateway["supportedEfforts"]
+  feedback?: Pick<PostHogFeedback, "capture">
 }
 
 export interface WebMessageShare {
@@ -195,11 +199,13 @@ export abstract class AgentChatSurface {
   }
 
   /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
-  protected async handleMessage(message: AgentChatMessage) {
+  protected async handleMessage(message: AgentChatMessage,
+    hooks: Pick<WorkspaceContext, "route" | "isCurrentInstallation" | "loadThreadContext" | "loadUploads"> = {}) {
     const { ref } = message
     if (!ref.direct && message.intent === "reply" && !message.text) return
     const ts = (message.receivedAt / 1000).toFixed(6)
     const result = await this.messages.handle(ref.installation, {
+      ...hooks,
       source: {
         kind: this.id, channel: ref.conversation, ts, senderId: message.sender.id,
         botUserId: message.botName ?? this.displayName,
@@ -261,6 +267,11 @@ export abstract class AgentChatSurface {
     const binding = bindings.find(item => item.sessionId === session.id)
     const sender = binding && await this.messages.storedLinkedSender(installation, session, binding.senderId)
     if (!sender) return
+    if (binding.directLinkId) {
+      if (binding.directLinkId !== sender.linkId) return
+      const ref: ConversationRef = { surface: this.id, installation, conversation: binding.conversationId, direct: true }
+      return { ref, senderId: sender.senderId, linkId: sender.linkId }
+    }
     const sources = (await this.store.listEvents(session.id)).map(event => event.payload.source as Record<string, string> | undefined)
     const source = sources.findLast(item => item?.kind === this.id
       && (item.threadTs ? `${item.channel}:${item.threadTs}` : item.channel) === binding.conversationId)

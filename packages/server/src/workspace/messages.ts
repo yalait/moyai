@@ -116,6 +116,7 @@ export type WorkspaceReply = AgentChatReply
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
+  disableTools?: boolean
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
   /** Replies for a command that opens the conversation's session itself; no turn is started. */
@@ -178,6 +179,8 @@ export interface WorkspaceContext {
   reserveSignIn?(nonce: string, expiresAt: number): Promise<boolean>
   profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
+  /** Stage native uploads only after the sender, owner and destination have been checked. */
+  loadUploads?(owner: SenderProfile): Promise<string[] | string>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
   notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
 }
@@ -447,7 +450,7 @@ export class WorkspaceMessages {
 
   /** Existing conversation grants are authoritative, including sessions predating source metadata. */
   async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
-    const result: Array<{ sessionId: string; senderId: string; conversationId: string; openingMessageId?: string }> = []
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string; openingMessageId?: string; directLinkId?: string }> = []
     const senders = `${this.channel.id}:sender:${installation}:`
     for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
@@ -456,9 +459,10 @@ export class WorkspaceMessages {
       const senderId = key.slice(senders.length)
       const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
       for (const grant of await this.store.listGatewayGrants(prefix)) {
-        const binding = this.box.open<{ id: string; openingMessageId?: string }>(grant.key, grant.encrypted)
+        const binding = this.box.open<{ id: string; openingMessageId?: string; directLinkId?: string }>(grant.key, grant.encrypted)
         if (binding) result.push({
           sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length), openingMessageId: binding.openingMessageId,
+          ...(binding.directLinkId && { directLinkId: binding.directLinkId }),
         })
       }
     }
@@ -497,6 +501,7 @@ export class WorkspaceMessages {
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
     fromSessionId: string | null, toSessionId: string, onBound?: (tx: Store) => Promise<void>,
+    directLinkId?: string,
   ) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
     const slot = (sessionId: string) => `${this.channel.id}:bound:${installation}:${senderId}:${userId}:${sessionId}`
@@ -504,6 +509,11 @@ export class WorkspaceMessages {
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
       if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
+      if (directLinkId) {
+        const senderKey = `${this.channel.id}:sender:${installation}:${senderId}`
+        const link = this.sender(senderKey, await tx.getGatewayGrant(senderKey))
+        if (link?.linkId !== directLinkId || link.account?.userId !== userId) return raw
+      }
       await tx.updateGatewayGrant(slot(toSessionId), async held => {
         rebound = !held
         return held ?? this.box.seal(slot(toSessionId), { conversationId })
@@ -513,9 +523,26 @@ export class WorkspaceMessages {
       if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async held =>
         this.box.open<{ conversationId: string }>(slot(fromSessionId), held)?.conversationId === conversationId ? null : held)
       await onBound?.(tx)
-      return this.box.seal(key, { ...binding, id: toSessionId })
+      return this.box.seal(key, { ...binding, id: toSessionId, ...(directLinkId && { directLinkId }) })
     })
     return rebound
+  }
+
+  /** Forget the chat address, not the user's session. Never detach a newer binding. */
+  async detachConversation(installation: string, sender: SenderProfile, conversationId: string, sessionId: string) {
+    const scope = `${installation}:${sender.senderId}:${sender.account.userId}`
+    const key = `${this.channel.id}:conversation:${scope}:${conversationId}`
+    const slot = `${this.channel.id}:bound:${scope}:${sessionId}`
+    let removed = false
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (this.box.open<{ id: string }>(key, raw)?.id !== sessionId) return raw
+      if (!await this.profileUnchanged(tx, installation, sender)) return raw
+      await tx.updateGatewayGrant(slot, async held =>
+        this.box.open<{ conversationId: string }>(slot, held)?.conversationId === conversationId ? null : held)
+      removed = true
+      return null
+    })
+    return removed
   }
 
   async ownsConversation(
@@ -814,6 +841,7 @@ export class WorkspaceMessages {
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | WorkspaceReply | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
+    let staged: { owner: { id: string; teamId: string | null }; ids: string[] } | undefined
     const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
     const key = `${this.channel.id}:sender:${installation}:${sender.id}`
     const prompt = message.text.trim()
@@ -1093,10 +1121,10 @@ export class WorkspaceMessages {
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
               message: authored, userAuthored: !!authored,
               prompt: [author && threadContext, author && message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
-              interactive: Boolean(this.login && (direct ? author?.allowTools : author?.allowChannelTools)),
+              interactive: Boolean(!route.disableTools && this.login && (direct ? author?.allowTools : author?.allowChannelTools)),
               loginRevision: author?.account.revision,
             }
-            if (author && existing && !session.botId && authored && !pullRequestApprovalId(prompt) && this.sessions.steerTurn) {
+            if (!context.loadUploads && author && existing && !session.botId && authored && !pullRequestApprovalId(prompt) && this.sessions.steerTurn) {
               const outcome = await this.sessions.steerTurn({
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
                 initiatorUserId: turn.initiator.userId,
@@ -1117,7 +1145,15 @@ export class WorkspaceMessages {
               context.onRefused?.()
               return checked.problem
             }
-            started = await this.sessions.startTurn(turn)
+            if (context.loadUploads && !staged) {
+              if (!author || owner.senderId !== author.senderId) return
+              const uploads = await context.loadUploads(owner)
+              if (typeof uploads === "string") return uploads
+              staged = { owner: { id: userId, teamId }, ids: uploads }
+              continue // Repeat admission and link checks after downloading.
+            }
+            started = await this.sessions.startTurn({ ...turn, ...(staged && { uploads: staged.ids }) })
+            staged = undefined // startTurn claimed them for this session
             if (anonymous) await context.promptAnonymousLink?.().catch(() => {})
             break
           } catch (error) {
@@ -1165,6 +1201,10 @@ export class WorkspaceMessages {
       if (context.admitted && (!(error instanceof WorkspaceError) || error.statusCode >= 500)) throw error
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
+      if (staged) {
+        const { ids, owner } = staged
+        await Promise.allSettled(ids.map(id => this.store.attachments.discard(owner, id)))
+      }
       await releaseAdmission()
       await release()
     }

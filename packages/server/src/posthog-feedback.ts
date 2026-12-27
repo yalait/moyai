@@ -58,7 +58,7 @@ export class PostHogFeedback {
 
   async capture(
     session: Pick<Session, "id" | "teamId" | "harnessId" | "modelId">,
-    input: { expectations: string; userId: string; surface: "web" | "slack" },
+    input: { expectations: string; userId: string; surface: "web" | "slack" | "mattermost" | "teams" },
   ): Promise<"sent" | "disabled" | "failed"> {
     try {
       const { enabled, host, sealedKey } = await this.read()

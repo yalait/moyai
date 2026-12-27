@@ -14,7 +14,7 @@ import {
 } from "./profiles.js"
 import { slackConversationId, unthreadedDM } from "./sync.js"
 import type { SlackThreadEvents } from "./thread.js"
-import type { GoalSummary } from "../runtime/goals.js"
+import { goalCommand, matchHarness, modelIdMax, setSessionModel } from "../agentchat/session-actions.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals" | "decideApproval">>
@@ -64,7 +64,6 @@ const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
 const profileOps = new Map<string, "save" | "delete">([
   ["save", "save"], ["delete", "delete"], ["remove", "delete"], ["rm", "delete"],
 ])
-const modelIdMax = 512
 
 /**
  * Parses a mention or a bare prefixed message into a session command. Every
@@ -151,11 +150,6 @@ type ChatSwitch = NonNullable<ReturnType<typeof chatSwitch>>
 interface HarnessCatalog {
   all: HarnessEntry[]
   enabled: HarnessEntry[]
-}
-
-function matchHarness(harnesses: HarnessEntry[], wanted: string) {
-  return harnesses.find(harness =>
-    [harness.id, harness.slug, harness.name].some(name => name.toLowerCase() === wanted.toLowerCase()))
 }
 
 const claudeTier = /^(?:haiku|sonnet|opus|fable)$/
@@ -449,7 +443,7 @@ export class SlackSessionCommands {
         : startFirst
     }
     if (command?.action === "goal") {
-      return session ? this.goalCommand(session, command.op) : startFirst
+      return session ? goalCommand(this.sessions.goals, session, command.op) : startFirst
     }
     if (command?.action === "pin") {
       return session ? this.pin(session, sender, command.pinned) : startFirst
@@ -494,7 +488,7 @@ export class SlackSessionCommands {
     }
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session, command.modelId, known) : this.modelPicker(scope, sender, session, catalog, current)
+      return command.modelId ? setSessionModel(this.store, session, command.modelId, known) : this.modelPicker(scope, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available harnesses: ${this.available(catalog)}.`, scope,
@@ -507,7 +501,7 @@ export class SlackSessionCommands {
         ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
-      if (command.modelId) return this.setModel(session, command.modelId, known)
+      if (command.modelId) return setSessionModel(this.store, session, command.modelId, known)
       return `${current} Pick a different harness to switch: ${this.available(catalog)}.`
     }
     return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
@@ -539,24 +533,6 @@ export class SlackSessionCommands {
     const here = threadTs ? "This thread" : "This chat"
     const suffix = rebound ? ` ${here} now continues there.` : ` Follow it in Moyai; ${here.toLowerCase()} stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
-  }
-
-  /** Owner controls for this session's persistent goal; the agent creates goals via goal_create. */
-  private async goalCommand(session: Session, op: "status" | "pause" | "resume" | "cancel"): Promise<string> {
-    const goals = this.sessions.goals
-    if (!goals) return "Goals aren’t available here."
-    const missing = "No goal in this session. Ask for one with `!goal <objective>`."
-    if (op === "status") {
-      const goal = await goals.status(session.id)
-      return goal ? formatGoal(goal) : missing
-    }
-    const result = op === "pause" ? await goals.pause(session)
-      : op === "resume" ? await goals.resume(session) : await goals.cancel(session)
-    if (result === null) return missing
-    if (typeof result === "string") return result
-    return op === "pause" ? "Goal paused; no checks run until `!goal resume`."
-      : op === "resume" ? "Goal resumed; it checks again now."
-        : "Goal cancelled."
   }
 
   /** A pin belongs to the person who sent the command, not to the session's owner. */
@@ -641,7 +617,7 @@ export class SlackSessionCommands {
     pick: { harnessId: string } | { modelId: string } | { effort: ReasoningEffort | typeof effortDefault },
   ): Promise<string> {
     if ("effort" in pick) return this.setEffort(session, pick.effort, sender)
-    if ("modelId" in pick) return this.setModel(session, pick.modelId, true)
+    if ("modelId" in pick) return setSessionModel(this.store, session, pick.modelId, true)
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -671,7 +647,7 @@ export class SlackSessionCommands {
     // The session's model can change while the catalog loads.
     const latest = await this.store.getSession(session.id)
     if (!latest) return null
-    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, model.known)
+    if (target.id === latest.harnessId) return setSessionModel(this.store, latest, model.modelId, model.known)
     return this.switchTo(request, sender.senderId, latest, target, model.modelId, sender.account.revision)
   }
 
@@ -744,15 +720,6 @@ export class SlackSessionCommands {
     return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`
   }
 
-  private async setModel(session: Session, modelId: string, known: boolean) {
-    if (modelId.length > modelIdMax) return "That model id is too long."
-    if (modelId === session.modelId) return `Already using \`${modelId}\`.`
-    // A level picked for the previous model may not exist on this one.
-    const updated = await this.store.updateSession(session.id, { modelId, reasoningEffort: null })
-    if (!updated) return "Start a session in this thread first."
-    const resetNote = session.reasoningEffort ? " Reasoning effort is back to the model’s default." : ""
-    return `Switching to \`${modelId}\` from the next turn.${resetNote}${known ? "" : " If the model id is wrong, the turn will fail — send `!model` to check."}`
-  }
 }
 
 /** Ties a dropdown to its conversation: the thread, or the DM itself when there is none. */
@@ -772,14 +739,4 @@ function withNotice(notice: string, reply: string | WorkspaceReply): string | Wo
 
 function withLink(link: string | undefined) {
   return link ? ` ${link}` : ""
-}
-
-function formatGoal(goal: GoalSummary) {
-  return [
-    `Goal (${goal.state}): ${goal.objective}`,
-    `Done when:\n${goal.criteria.map(criterion =>
-      `• ${criterion.status === "passed" ? "✅" : criterion.status === "failed" ? "❌" : "⬜"} ${criterion.text}${criterion.evidence ? ` — ${criterion.evidence}` : ""}`).join("\n")}`,
-    goal.note ? `Latest note: ${goal.note}` : "",
-    `Working turns used: ${goal.maxTicks === null ? goal.ticks : `${goal.ticks}/${goal.maxTicks}`}${goal.expiresAt === null ? "" : ` · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`}`,
-  ].filter(Boolean).join("\n")
 }

@@ -10,6 +10,15 @@ import { MattermostInbox } from "./inbox.js"
 export class MattermostReceiver {
   installation?: string
   private backoff = 1000
+  private socket?: WebSocket
+  private sequence = 0
+
+  typing(channel: string, thread?: string) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ action: "user_typing", seq: ++this.sequence,
+        data: { channel_id: channel, parent_id: thread ?? "" } }))
+    }
+  }
 
   constructor(private readonly settings: MattermostSettings, private readonly client: MattermostClient,
     private readonly store: Store, private readonly pool: pg.Pool | undefined,
@@ -112,6 +121,7 @@ export class MattermostReceiver {
       if (!hello && raw.event === "hello") {
         clearTimeout(deadline)
         hello = true
+        this.socket = ws
         this.backoff = 1000
         void sync()
       } else if (hello && raw.event === "posted") {
@@ -123,6 +133,7 @@ export class MattermostReceiver {
     try {
       await once(ws, "close")
     } finally {
+      if (this.socket === ws) this.socket = undefined
       signal.removeEventListener("abort", stop)
       clearInterval(heartbeat)
       clearTimeout(deadline)

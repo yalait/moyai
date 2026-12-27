@@ -62,6 +62,8 @@ export interface AgentChatReply {
   /** Plain fallback text. Always present so every surface can show something. */
   text: string
   card?: AgentChatCard
+  /** An owner-requested, session-scoped file, never a provider URL or local path. */
+  upload?: { sessionId: string; id: string; name: string; size: number }
   /**
    * A layout native to the surface that produced it, such as Slack Block Kit
    * built by a Slack command. Only that surface renders it.

@@ -1,3 +1,4 @@
+import { Readable } from "node:stream"
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -23,8 +24,8 @@ export class MattermostClient {
     try {
       const res = await fetch(`${this.settings.baseUrl}/api/v4${path}`, {
         signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), method, redirect: "error",
-        headers: { Authorization: `Bearer ${this.settings.botToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        headers: { Authorization: `Bearer ${this.settings.botToken}`, ...(body instanceof FormData ? {} : { "Content-Type": "application/json" }) },
+        body: body instanceof FormData ? body : JSON.stringify(body),
       })
       if (!res.ok) {
         const after = res.headers.get("retry-after")
@@ -50,10 +51,26 @@ export class MattermostClient {
     return this.request(`/users/${segment(botId)}/channels`, z.array(channel), signal)
   }
 
+  async thread(rootId: string, signal: AbortSignal) {
+    return (await this.request(`/posts/${segment(rootId)}/thread`, page, signal)).posts
+  }
+
+  async canPostTo(channelId: string, userId: string, signal: AbortSignal) {
+    const type = await this.channelType(channelId, signal)
+    return (type === "O" || type === "P") && await this.isMember(channelId, userId, signal)
+      && await this.isMember(channelId, (await this.identify(signal)).id, signal)
+  }
+
   async channelType(channelId: string, signal: AbortSignal) {
     const result = await this.request(`/channels/${segment(channelId)}`, channel, signal)
     if (result.id !== channelId) throw new MattermostApiError(0, "channel")
     return result.type
+  }
+
+  async userByName(username: string, signal: AbortSignal) {
+    const user = await this.request(`/users/username/${encodeURIComponent(username)}`,
+      z.object({ id, username: z.string() }), signal)
+    return user.username.toLowerCase() === username.toLowerCase() ? user.id : undefined
   }
 
   async isMember(channelId: string, userId: string, signal: AbortSignal) {
@@ -74,8 +91,48 @@ export class MattermostClient {
       .sort((a, b) => a.create_at - b.create_at || a.id.localeCompare(b.id))
   }
 
-  send(channelId: string, thread: string | undefined, message: string, signal: AbortSignal) {
-    return this.request("/posts", z.object({ id }), signal, { channel_id: channelId, root_id: thread, message })
+  fileInfo(fileId: string, signal: AbortSignal) {
+    return this.request(`/files/${segment(fileId)}/info`, z.object({
+      id, post_id: id, user_id: id.optional(), name: z.string(), size: z.number().int().positive(),
+    }), signal)
+  }
+
+  async download(fileId: string, size: number, signal: AbortSignal) {
+    const response = await fetch(`${this.settings.baseUrl}/api/v4/files/${segment(fileId)}`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), redirect: "error",
+      headers: { Authorization: `Bearer ${this.settings.botToken}` },
+    })
+    if (!response.ok || !response.body) {
+      await response.body?.cancel()
+      throw new MattermostApiError(response.status, "download")
+    }
+    const reader = response.body.getReader()
+    async function* chunks() {
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+          if (total > size) throw new Error("Attachment larger than declared")
+          yield Buffer.from(value)
+        }
+        if (total !== size) throw new Error("Truncated attachment")
+      } finally { await reader.cancel() }
+    }
+    return Readable.from(chunks())
+  }
+
+  async upload(channelId: string, name: string, data: Blob, signal: AbortSignal) {
+    const body = new FormData()
+    body.append("channel_id", channelId)
+    body.append("files", data, name)
+    const result = await this.request("/files", z.object({ file_infos: z.array(z.object({ id })).length(1) }), signal, body)
+    return result.file_infos[0].id
+  }
+
+  send(channelId: string, thread: string | undefined, message: string, signal: AbortSignal, fileIds?: string[]) {
+    return this.request("/posts", z.object({ id }), signal, { channel_id: channelId, root_id: thread, message, file_ids: fileIds })
   }
 
   async edit(postId: string, message: string, signal: AbortSignal) {

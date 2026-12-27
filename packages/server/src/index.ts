@@ -385,8 +385,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
-    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))))
   registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
@@ -406,10 +404,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     login: slackLogin?.senderLogin,
     isActive: accounts && (id => accounts.isActive(id)),
     listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+    listEfforts: (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
+    feedback: postHogFeedback,
   }
-  if (config.mattermost) {
-    chats.register(new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool))
-  }
+  const mattermost = config.mattermost && new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool)
+  if (mattermost) chats.register(mattermost)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
+    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
+    mattermost?.tools)
   // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
   const teams = config.databaseUrl
     ? new TeamsChat(config.teams, store, config, orchestrator, chatDeps)

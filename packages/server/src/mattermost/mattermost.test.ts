@@ -4,10 +4,11 @@ import { EventEmitter, once } from "node:events"
 import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
-import { RunSchema } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
 import Fastify from "fastify"
 import type pg from "pg"
 import { WebSocketServer, type WebSocket } from "ws"
+import type { ChatSessions } from "../agentchat/commands.js"
 import { AgentChatRegistry } from "../agentchat/registry.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -56,22 +57,29 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   const orchestrator = new SessionOrchestrator(config, store, createSandboxProvider(config),
     createCheckpointStorage(config), new LiteLLMGateway(config))
   const starts: Parameters<WorkspaceSessions["startTurn"]>[0][] = []
-  const sessions: WorkspaceSessions = {
+  const sessions: ChatSessions = {
+    switchHarness: orchestrator.switchHarness.bind(orchestrator),
     createSession: orchestrator.createSession.bind(orchestrator),
     watchEvents: orchestrator.watchEvents.bind(orchestrator),
     async startTurn(params) {
       starts.push(params)
       const run = RunSchema.parse({
         ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel, harnessId: "codex", writerEpoch: 1,
-        startedAt: new Date().toISOString(),
+        startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
       })
       await store.createRun(run)
+      if (params.uploads) {
+        const session = await store.getSession(params.sessionId)
+        assert.ok(session)
+        const uploads = await store.attachments.claim(session, params.uploads)
+        await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, uploads })
+      }
       await params.onQueued?.(store, run.id, 0)
       await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: `answer ${starts.length}` })
       return { run, deduplicated: false }
     },
   }
-  const sent: { channel_id: string; root_id?: string; message: string }[] = []
+  const sent: { channel_id: string; root_id?: string; message: string; file_ids?: string[] }[] = []
   const edits: string[] = []
   const history: Record<string, Post> = {}
   const requests: string[] = []
@@ -82,14 +90,21 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     res.setHeader("Content-Type", "application/json")
     if (req.headers.authorization !== "Bearer test-bot") return res.writeHead(401).end()
     const answer = (body: unknown) => res.end(JSON.stringify(body))
+    if (path === "/files/f1/info") return answer({ id: "f1", post_id: "withfile", user_id: "u1", name: "note.txt", size: 4 })
+    if (path === "/files/f1") return res.end("test")
     if (path === "/users/me") return answer({ id: "bot", username: "moyai" })
     if (path === "/users/bot/channels") return answer([{ id: "c1", type: "O" }, { id: "dm", type: "D" }])
     if (path === "/channels/c1" || path === "/channels/dm") return answer({ id: path.split("/")[2], type: path.endsWith("dm") ? "D" : "O" })
     if (path.startsWith("/channels/") && path.endsWith("/posts") && url.searchParams.has("since")) return answer({ posts: history })
-    if (path === "/channels/c1/members/u1") return answer({ channel_id: "c1", user_id: "u1" })
+    if (path === "/users/username/colleague") return answer({ id: "u2", username: "colleague" })
+    if (/^\/channels\/c1\/members\/(u1|u2|bot)$/.test(path)) return answer({ channel_id: "c1", user_id: path.split("/").at(-1) })
+    if (path === "/posts/root/thread") return answer({ posts: history })
     if (path.startsWith("/posts/") && req.method === "GET") return answer(history[path.split("/")[2]])
     let body = ""
     for await (const chunk of req) body += chunk
+    if (path === "/files" && req.method === "POST" && body.includes("note.txt") && body.includes("test")) {
+      return answer({ file_infos: [{ id: "sentfile" }] })
+    }
     if (path === "/posts" && req.method === "POST") {
       sent.push(JSON.parse(body))
       if (sent.at(-1)?.message === "uncertain") return res.destroy()
@@ -103,7 +118,9 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   })
   const sockets: WebSocket[] = []
   const wss = new WebSocketServer({ server, path: "/chat/api/v4/websocket" })
+  const socketActions: string[] = []
   wss.on("connection", (socket, req) => {
+    socket.on("message", value => socketActions.push(JSON.parse(value.toString()).action))
     if (req.headers.authorization !== "Bearer test-bot") return socket.close()
     sockets.push(socket)
     socket.send(JSON.stringify({ event: "posted", data: { post: post("early", "link", { channel_id: "dm" }) } }))
@@ -114,7 +131,10 @@ async function harness(t: TestContext, pool?: pg.Pool) {
   const address = server.address()
   assert.ok(address && typeof address !== "string")
   const settings = { baseUrl: `http://127.0.0.1:${address.port}/chat`, botToken: "test-bot" }
-  const chat = new MattermostChat(settings, store, config, sessions, {}, pool)
+  const chat = new MattermostChat(settings, store, config, sessions, {
+    listModels: async () => [{ id: "example-model" }, { id: "other-model" }],
+    listEfforts: async () => ["low", "high"],
+  }, pool)
   const surfaces = new AgentChatRegistry()
   const app = Fastify()
   t.after(async () => {
@@ -140,7 +160,7 @@ async function harness(t: TestContext, pool?: pg.Pool) {
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  return { chat, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings }
+  return { chat, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions }
 }
 
 test("link and unlink via socket DMs without an inbound HTTP hook", async t => {
@@ -187,7 +207,7 @@ test("mentions create threads, replies continue them, duplicates and unrelated e
   assert.equal(sent.at(-1)?.channel_id, "dm")
 })
 
-test("a channel-only event catches up in order; attachments and bare mentions only get hints", async t => {
+test("a channel-only event catches up in order; inaccessible attachments and bare mentions do not start turns", async t => {
   const { history, sockets, starts, sent, link, send } = await harness(t)
   await link()
   history.reply = post("reply", "follow up", { root_id: "opening", create_at: Date.now() + 1 })
@@ -261,7 +281,10 @@ test("only the advisory lock holder opens a socket, and losing it stops the rece
     },
   } as unknown as pg.Pool
   const { chat, sockets, settings, store, sessions } = await harness(t, pool)
-  const follower = new MattermostChat(settings, store, config, sessions, {}, pool)
+  const follower = new MattermostChat(settings, store, config, sessions, {
+    listModels: async () => [{ id: "example-model" }, { id: "other-model" }],
+    listEfforts: async () => ["low", "high"],
+  }, pool)
   t.after(() => follower.close())
   follower.start()
   await until(() => releases.length > 0, "follower released connection")
@@ -271,4 +294,183 @@ test("only the advisory lock holder opens a socket, and losing it stops the rece
   connections[0].emit("error", new Error("lost"))
   await until(() => sockets[0].readyState === sockets[0].CLOSED && releases.length === 2, "lease loss")
   assert.deepEqual(releases, [false, true])
+})
+
+function dmDriver({ sent, send }: { sent: { message: string }[]; send: (value: unknown) => void }) {
+  return async (text: string, id: string = randomUUID()) => {
+    const count = sent.length
+    send(post(id, text, { channel_id: "dm" }))
+    await until(() => sent.length > count, `reply to ${text}`)
+    return sent.at(-1)!.message
+  }
+}
+
+test("DM commands set the first harness and model without running a task; preferences, new and sync stay local", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  assert.match(await dm("!help"), /!harness/)
+  assert.match(await dm("!harness bogus example-model"), /unavailable/)
+  assert.match(await dm("!agent codex example-model"), /codex.*example-model/)
+  assert.match(await dm("!profile save work"), /Saved/)
+  assert.match(await dm("!model nonexistent"), /not found/)
+  assert.match(await dm("/model other-model"), /other-model/)
+  assert.match(await dm("!effort high"), /high/)
+  assert.match(await dm("!model"), /codex.*other-model.*high/)
+  assert.match(await dm("!profile work"), /example-model/)
+  assert.match(await dm("!model"), /codex.*example-model.*default/)
+  assert.equal(h.starts.length, 0)
+  await dm("first task")
+  const first = h.starts[0].sessionId
+  assert.equal((await h.store.getSession(first))?.harnessId, "codex")
+  assert.equal((await h.store.getSession(first))?.modelId, "example-model")
+  assert.match(await dm("!new", "reset"), /new session/)
+  assert.match(await dm("!sync nobody"), /unavailable/)
+  assert.match(await dm(`!sync ${first}`), /Connected/)
+  const session = await h.store.getSession(first)
+  assert.ok(session && await h.chat.sharesWebMessages(session))
+  h.send(post("reset", "!new", { channel_id: "dm" }))
+  await dm("follow up")
+  assert.equal(h.starts[1].sessionId, first)
+  await dm("!new")
+  assert.equal(await h.chat.sharesWebMessages(session), false)
+  await dm("second task")
+  assert.notEqual(h.starts[2].sessionId, first)
+  assert.equal(h.starts.length, 3)
+})
+
+test("authorized DM files are imported via the regular upload store and can be retrieved by the owner", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  h.history.withfile = post("withfile", "", { channel_id: "dm", file_ids: ["f1"] })
+  h.send(h.history.withfile)
+  await until(() => h.sent.length > 1, "attachment turn")
+  assert.equal(h.starts[0]?.prompt, ATTACHMENT_PROMPT)
+  assert.equal(h.starts[0].uploads?.length, 1)
+  assert.match(await dm("!files"), /note.txt/)
+  await dm("!file 1")
+  assert.deepEqual(h.sent.at(-1)?.file_ids, ["sentfile"])
+  h.history.forged = post("forged", "", { channel_id: "dm", file_ids: ["f1"], user_id: "another" })
+  h.send({ ...h.history.forged, user_id: "u1" })
+  await until(() => h.sent.some(p => p.message.includes("verify these attachments")), "reject forged association")
+  assert.equal(h.requests.filter(p => p === "/files/f1").length, 1)
+  assert.equal(h.starts.length, 1)
+})
+
+test("switching an existing session rebinds the DM; typing goes over the original socket", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("!harness claude-code example-model")
+  await dm("one")
+  const first = h.starts[0].sessionId
+  assert.match(await dm("!harness codex other-model"), /linked session.*codex.*other-model/)
+  await dm("two")
+  assert.notEqual(h.starts[1].sessionId, first)
+  const session = await h.store.getSession(h.starts[1].sessionId)
+  assert.equal(session?.modelId, "other-model")
+  assert.equal(session?.harnessId, "codex")
+  await until(() => h.socketActions.includes("user_typing"), "typing")
+})
+
+test("sleep, explicit steering and revocation stay inside one authorized thread", async t => {
+  const h = await harness(t)
+  await h.link()
+  const installation = (await h.chat.currentInstallation())!
+  const owner = (await h.chat.messages.profile(installation, "u1"))!
+  h.send(post("link2", "link", { user_id: "u2", channel_id: "dm" }))
+  await until(() => h.sent.length === 2, "second link")
+  const code = /`(u2\.[0-9a-f]{32})`/.exec(h.sent[1].message)?.[1]
+  assert.ok(code)
+  await h.chat.messages.link(installation, code, { id: "other", subject: "other", teamId: owner.account.teamId }, false)
+  const ask = async (id: string, text: string, user = "u1") => {
+    const before = h.sent.length
+    h.send(post(id, text, { root_id: id === "root" ? "" : "root", user_id: user }))
+    await until(() => h.sent.length > before, id)
+    return h.sent.at(-1)!.message
+  }
+  await ask("root", "@moyai work")
+  assert.match(await ask("sleep", "@moyai sleep"), /Paused/)
+  h.send(post("ignored", "not a turn", { root_id: "root" }))
+  assert.match(await ask("resume", "@moyai continue"), /answer 2/)
+  assert.match(await ask("allow", "!allow @colleague"), /can now steer/)
+  assert.match(await ask("steer", "please refine", "u2"), /answer 3/)
+  assert.equal(h.starts[2].sessionId, h.starts[0].sessionId)
+  assert.equal(h.starts[2].initiator?.userId, "other")
+  assert.equal(h.starts[2].interactive, false)
+  assert.match(await ask("revoke", "!revoke @colleague"), /revoked/)
+  h.send(post("denied", "more", { user_id: "u2", root_id: "root" }))
+  await ask("final", "continue")
+  assert.equal(h.starts.length, 4)
+  assert.match(h.starts[3].prompt, /continue/)
+})
+
+test("!post-to is a command, not a prompt, when tools are disabled or the destination is missing", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  assert.match(await dm("!post-to"), /channel-id/)
+  assert.match(await dm(`!post-to ${"x".repeat(26)} share the summary`), /Enable tools/)
+  assert.equal(h.starts.length, 0)
+})
+
+test("!bot runs only the linked user's enabled non-incognito bot through the shared identity", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  const installation = (await h.chat.currentInstallation())!
+  const owner = (await h.chat.messages.profile(installation, "u1"))!
+  const now = new Date().toISOString()
+  const bot = await h.store.upsertBot(BotSchema.parse({
+    id: "mine", ownerId: owner.account.userId, name: "Research", harnessId: "codex",
+    modelId: "other-model", enabled: true, createdAt: now, updatedAt: now,
+  }))
+  await h.store.upsertBot({ ...bot, id: "private", incognito: true })
+  await h.store.upsertBot({ ...bot, id: "theirs", ownerId: "other" })
+  assert.equal(await dm("!bot"), "`!bot mine` — Research")
+  assert.match(await dm("!bot private"), /unavailable/)
+  assert.match(await dm("!bot theirs"), /unavailable/)
+  assert.match(await dm("!bot mine"), /Connected to bot/)
+  assert.match(await dm("!harness claude-code"), /bot's settings/)
+  assert.equal(h.starts.length, 0)
+  await dm("do research")
+  const session = await h.store.getSession(h.starts[0].sessionId)
+  assert.equal(session?.botId, bot.id)
+  assert.equal(session?.harnessId, bot.harnessId)
+  assert.equal(session?.modelId, bot.modelId)
+  await h.store.upsertBot({ ...bot, enabled: false })
+  assert.match(await dm("keep going"), /unavailable/)
+  assert.equal(h.starts.length, 1)
+  assert.match(await dm("!new"), /new session/)
+})
+
+test("agent tools only expose the caller's thread, recheck permissions and refuse a second send", async t => {
+  const h = await harness(t)
+  await h.link()
+  h.send(post("root", "@moyai work"))
+  await until(() => h.sent.length === 2, "thread started")
+  const session = (await h.store.getSession(h.starts[0].sessionId))!
+  const source = h.starts[0].message!.source
+  const tools = h.chat.tools
+  assert.equal(tools.forTurn(session, "turn", { ...source, ownerId: "x" }), undefined)
+  const turn = tools.forTurn(session, "turn", { ...source, mattermostTarget: "c1" })!
+  await assert.rejects(turn.history())
+  const linkedSender = h.chat.messages.linkedSender.bind(h.chat.messages)
+  let allowed = true
+  h.chat.messages.linkedSender = async (...args) => {
+    const owner = await linkedSender(...args)
+    return owner && { ...owner, allowChannelTools: allowed }
+  }
+  h.history.root = post("root", "question")
+  h.history.good = post("good", "the answer", { root_id: "root" })
+  h.history.other = post("other", "secret answer", { root_id: "elsewhere" })
+  h.history.wrong = post("wrong", "secret answer", { root_id: "root", channel_id: "wrong" })
+  h.history.old = post("old", "secret answer", { root_id: "root", delete_at: 10 })
+  assert.deepEqual((await turn.history("ANSWER")).map(x => x.id), ["good"])
+  await turn.send("one explicit post")
+  await assert.rejects(turn.send("duplicate"))
+  allowed = false
+  await assert.rejects(turn.history())
+  assert.equal(h.sent.filter(p => p.message === "one explicit post").length, 1)
 })
