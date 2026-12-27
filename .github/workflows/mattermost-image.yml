@@ -1,0 +1,48 @@
+name: Publish Moyai with Mattermost
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mattermost-image.yml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package*.json"
+      - "packages/**"
+      - "scripts/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'yalait/moyai' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/yalait/moyai:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build server and sandbox
+        run: |
+          docker buildx build --platform linux/amd64 --target moyai --load \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE" .
+      - name: Verify Mattermost is present in the runtime
+        run: |
+          docker run --rm --network none --entrypoint node "$IMAGE" --input-type=module -e '
+            import { MattermostChat } from "./packages/server/dist/mattermost/index.js";
+            if (typeof MattermostChat !== "function") process.exit(1);
+          '
+      - name: Publish to the fork's container registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
