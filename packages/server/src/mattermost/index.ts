@@ -86,18 +86,29 @@ export class MattermostChat extends AgentChatSurface {
         const activity = bot?.installation === message.ref.installation
           ? postProgress(client, message.id, bot.id, signal, message.ref) : undefined
         if (activity) progress.set(message.ref, activity)
+        let ownerPrompt = false
         try {
           return await this.handleMessage(message, {
             // An agent-authored opening is not a user command or permission to post again.
             linkId: opening?.linkId,
-            route: async sender => opening ? {
-              owner: sender, disableTools: true, source: { agentAuthored: "true" },
-              allowed: async () => sender.linkId === opening.linkId && sender.senderId === message.sender.id
-                && await client.postAccess(message.ref.conversation, sender.senderId, signal) === "allowed",
-            } : routing.route(message, sender),
+            route: async sender => {
+              if (opening) return {
+                owner: sender, disableTools: true, source: { agentAuthored: "true" },
+                allowed: async () => sender.linkId === opening.linkId && sender.senderId === message.sender.id
+                  && await client.postAccess(message.ref.conversation, sender.senderId, signal) === "allowed",
+              }
+              const route = await routing.route(message, sender)
+              // Early progress is only for the owner's task. Teammates must pass admission first.
+              ownerPrompt = !!route && typeof route !== "string" && route.owner.senderId === sender.senderId
+                && !route.allowed && !/^\s*[!/]/.test(message.text) && !routing.catalog.isChatCommand(message.text)
+              return route
+            },
             onSession: (session, owner) => routing.steering.bound(message, session, owner),
             turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
-            progress: activity?.update,
+            progress: (phase, detail) => {
+              if (ownerPrompt && phase === "queued") activity?.start(phase)
+              else activity?.update(phase, detail)
+            },
             onDecision: reason => {
               if (reason === "turn_queued" || reason === "duplicate_message") opening?.queued()
               if (reason === "turn_queued") activity?.start()

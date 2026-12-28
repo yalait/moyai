@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, ra
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
 import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
+import { progressDetail } from "../agentchat/progress.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -81,17 +82,17 @@ export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "t
 function toolProgress({ name, details }: SessionEvent["payload"]) {
   const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
   const tool = typeof name === "string" ? name.toLowerCase().split(/[^a-z0-9_]/, 1)[0] : ""
-  if (kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(tool)) return "Running command…"
-  if (kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(tool)) return "Editing files…"
-  if (/^(read|read_file|view)$/.test(tool)) return "Reading files…"
-  if (/^(search|grep|glob|rg|ls|list_files)$/.test(tool)) return "Searching codebase…"
-  return "Using tools…"
+  if (kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(tool)) return progressDetail.command
+  if (kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(tool)) return progressDetail.edit
+  if (/^(read|read_file|view)$/.test(tool)) return progressDetail.read
+  if (/^(search|grep|glob|rg|ls|list_files)$/.test(tool)) return progressDetail.search
+  return progressDetail.tool
 }
 
 function statusProgress(payload: SessionEvent["payload"]) {
   // Fixed activity text only. Never forward the private sign-in notice.
-  if (payload.code === "auth_required") return "is waiting for you to open Moyai…"
-  if (payload.code === "auth_resumed") return "is continuing the task…"
+  if (payload.code === "auth_required") return progressDetail.signIn
+  if (payload.code === "auth_resumed") return progressDetail.resumed
   if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
   const text = payload.message.trim()
   // Status text is already redacted by the runner. Do not forward diagnostics,
@@ -1249,8 +1250,8 @@ export class WorkspaceMessages {
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
       if (event.kind === "tool_call") context.progress?.("tool", toolProgress(event.payload))
-      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", "Workspace ready…")
-      if (event.kind === "assistant_delta") context.progress?.("running", "Writing response…")
+      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", progressDetail.ready)
+      if (event.kind === "assistant_delta") context.progress?.("running", progressDetail.writing)
       if (event.kind === "assistant_segment" || (event.kind === "status" && event.payload.code === "long_wait")) notify("message")
       if (event.kind === "status") {
         if (event.payload.code === "reply_unavailable") replyUnavailable = true
