@@ -588,7 +588,11 @@ export const api = {
     }).then(slackChanged),
   /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
   chatSurfaceStatus: (surface: string) =>
-    req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+    req<{ available: boolean; linked: boolean; allowOrganization?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  setMattermostPreferences: (allowOrganization: boolean) =>
+    req<{ ok: true }>("/api/integrations/mattermost/preferences", {
+      method: "PATCH", body: JSON.stringify({ allowOrganization }),
+    }),
   chatSurfaceSharing: (surface: string, sessionId: string) =>
     req<{ shared: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sessions/${encodeURIComponent(sessionId)}`),
   syncMattermost: (sessionId: string) =>

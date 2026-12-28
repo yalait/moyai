@@ -13,6 +13,7 @@ const link = z.object({
   /** Channel and group requests. Defaults to `allowTools`, matching Slack's single checkbox. */
   allowChannelTools: z.boolean().optional(),
 }).strict()
+const preferences = z.object({ allowOrganization: z.boolean() }).strict()
 const isJsonObject = (body: string) => {
   try {
     const value: unknown = JSON.parse(body)
@@ -68,7 +69,17 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
         const user = getRequestUser(request, config)!
         const current = await surface.currentInstallation()
         if (!current) return { available: false, linked: false }
+        if (surface.capabilities.organizationSteering) {
+          const profile = await surface.messages.linkedSender(current, { userId: user.id, teamId: user.teamId })
+          return { available: true, linked: !!profile, allowOrganization: profile?.allowOrganization }
+        }
         return { available: true, linked: await surface.messages.isLinked(current, user.id) }
+      })
+      if (surface.capabilities.organizationSteering) routes.patch(`/api/integrations/${id}/preferences`, async request => {
+        const parsed = preferences.safeParse(request.body)
+        if (!parsed.success) throw new WorkspaceError(`Check your ${displayName} preferences.`)
+        await surface.messages.setPreferences(await installation(), getRequestUser(request, config)!, parsed.data)
+        return { ok: true }
       })
       routes.get(`/api/integrations/${id}/sessions/:session`, async request => {
         const user = getRequestUser(request, config)!

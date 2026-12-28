@@ -3,6 +3,7 @@ import { MessagesSquare } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ApiError, api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { SearchSelect } from "./SearchSelect"
 
 interface ChatSurfaceAccessProps {
   /** AgentChat surface ID, for example "teams". */
@@ -84,7 +85,8 @@ export function MattermostSyncDialog({ sessionId, onClose }: { sessionId: string
  * routes (`/api/integrations/<surface>`). Hidden when the surface isn't set up.
  */
 export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: ChatSurfaceAccessProps) {
-  const [status, setStatus] = React.useState<{ available: boolean; linked: boolean } | null>()
+  const [steeringError, setSteeringError] = React.useState("")
+  const [status, setStatus] = React.useState<{ available: boolean; linked: boolean; allowOrganization?: boolean } | null>()
   const [failed, setFailed] = React.useState(false)
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
   const [open, setOpen] = React.useState(false)
@@ -95,6 +97,7 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: Cha
   React.useEffect(() => {
     let active = true
     setFailed(false)
+    setSteeringError("")
     void api.chatSurfaceStatus(surface).then(result => { if (active) setStatus(result) })
       .catch(error => {
         if (!active) return
@@ -112,15 +115,28 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: Cha
     setBusy(true)
     setError("")
     try {
-      await api.linkChatSurface(surface, String(form.get("code")), Boolean(allowToolChoice && form.has("allowTools")))
+      const result = await api.linkChatSurface(surface, String(form.get("code")), Boolean(allowToolChoice && form.has("allowTools")))
+      setSteeringError("")
       setOpen(false)
-      setStatus({ available: true, linked: true })
+      setStatus({ available: true, linked: true, allowOrganization: result.allowOrganization })
     } catch (err) { setError(errorMessage(err)) }
+    finally { setBusy(false) }
+  }
+
+  async function updateMattermostOrganization(value: string) {
+    if (busy) return
+    setBusy(true)
+    setSteeringError("")
+    try {
+      await api.setMattermostPreferences(value === "org")
+      setStatus(current => current && { ...current, allowOrganization: value === "org" })
+    } catch (err) { setSteeringError(errorMessage(err)) }
     finally { setBusy(false) }
   }
 
   if (status === null || status?.available === false) return setup?.(refresh) ?? null
   const linked = !!status?.linked
+  const organization = status?.allowOrganization
   return <>
     <section className="management-row integration-access" aria-label={name}>
       <MessagesSquare size={21} />
@@ -131,9 +147,21 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: Cha
             : `Send “link” to Moyai in a ${name} chat, then enter the code here.`}</p>
       </div>
       {failed ? <Button variant="outline" onClick={refresh}>Retry</Button>
-        : status && <Button variant="outline" onClick={() => { setError(""); setOpen(true) }}>
+        : status && <Button variant="outline" disabled={busy} onClick={() => { setError(""); setOpen(true) }}>
           {linked ? "Link another account" : `Link ${name}`}</Button>}
     </section>
+    {surface === "mattermost" && linked && organization !== undefined && <section className="management-row integration-access">
+      <div className="management-row-copy">
+        <h2>Who can steer my Mattermost threads</h2>
+        <p>{organization
+          ? "Linked teammates in the same organization and channel may direct your session by replying."
+          : <>To add someone in one thread, reply <code>!allow @teammate</code> in that thread.</>}</p>
+        {steeringError && <ErrorNotice>{steeringError}</ErrorNotice>}
+      </div>
+      <SearchSelect compact label="Mattermost access" disabled={busy}
+        options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
+        value={organization ? "org" : "owner"} onChange={value => void updateMattermostOrganization(value)} />
+    </section>}
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title={`Link ${name}`}
       description={`Send “link” in a direct chat with Moyai in ${name}. Enter the code from that chat to start sessions as you.`}
       footer={<Button form={formId} type="submit" disabled={busy}>{busy ? "Linking…" : "Link account"}</Button>}>

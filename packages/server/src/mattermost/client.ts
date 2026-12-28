@@ -142,6 +142,22 @@ export class MattermostClient {
     return user.username.toLowerCase() === username.toLowerCase() ? user.id : undefined
   }
 
+  // Shared channels can also contain guests and remote members. Membership alone is not local identity.
+  async isLocalTeammate(channelId: string, userId: string, signal: AbortSignal) {
+    try {
+      const type = await this.channelType(channelId, signal)
+      if (type !== "O" && type !== "P") return false
+      const user = await this.request(`/users/${segment(userId)}`, z.object({
+        id, roles: z.string(), remote_id: z.string().nullish(), is_bot: z.boolean().optional(), delete_at: z.number().optional(),
+      }), signal)
+      const roles = user.roles.split(/\s+/)
+      return user.id === userId && !user.remote_id && !user.is_bot && !user.delete_at && !roles.includes("system_guest")
+        && (roles.includes("system_user") || roles.includes("system_admin"))
+    } catch {
+      return false
+    }
+  }
+
   private async checkMember(channelId: string, userId: string, signal: AbortSignal) {
     const member = await this.request(`/channels/${segment(channelId)}/members/${segment(userId)}`,
       z.object({ channel_id: id, user_id: id }), signal)
