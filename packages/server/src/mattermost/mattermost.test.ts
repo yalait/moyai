@@ -601,6 +601,29 @@ test("long Markdown answers stay in one DM thread, in order and without truncati
   assert.equal(parts.map(p => p.message).join("").replace(/\s/g, ""), answer.replace(/\s/g, ""))
 })
 
+test("an owner sees activity during slow workspace creation before the turn is queued", async t => {
+  const h = await harness(t)
+  await h.link()
+  const create = h.sessions.createSession
+  let resume!: () => void
+  const ready = new Promise<void>(resolve => { resume = resolve })
+  h.sessions.createSession = async params => {
+    await ready
+    return create(params)
+  }
+  try {
+    h.send(post("opening", "@moyai investigate"))
+    await until(() => h.reactions.some(r => r.post_id === "opening" && r.user_id === "bot"), "preparation reaction")
+    assert.equal(h.starts.length, 0)
+    assert.equal(h.sent.length, 1)
+  } finally {
+    resume()
+  }
+  await until(() => h.sent.length === 2 && !h.reactions.length, "answer and cleanup")
+  assert.equal(h.sent[1].root_id, "opening")
+  assert.equal(h.sent[1].message, "answer 1")
+})
+
 test("long turns edit a single status into the reply, keeping reactions on the prompt", async t => {
   const h = await harness(t)
   await h.link()
