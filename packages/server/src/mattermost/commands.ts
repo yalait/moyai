@@ -58,7 +58,7 @@ function choices(owner: SenderProfile, session: Session | undefined, command: Se
   lines.push(`Choose a ${command} or type \`!${command} <value>\`:`)
   return pickerReply({
     senderId: owner.senderId, linkId: owner.linkId, sessionId: session?.id, modelId: session?.modelId,
-  }, command, lines.join("\n"), values, label)
+  }, command, lines.join("\n"), values, label, "select")
 }
 
 /** Text controls run inside WorkspaceMessages' admission queue, not in the model prompt. */
@@ -198,6 +198,8 @@ export class MattermostCommands {
           if (!ref.direct) return session ? describe(session) : "Ask for the model list in a DM."
           const query = command.modelId?.slice(1).trim().toLowerCase() ?? ""
           const models = (await this.models(owner)).filter(id => id.toLowerCase().includes(query))
+          // Keep exact IDs reachable even beyond the first page of partial matches.
+          if (query) models.sort((a, b) => Number(b.toLowerCase() === query) - Number(a.toLowerCase() === query))
           return choices(owner, session, "model", models)
         }
         if (!session) return undefined // openingSettings chooses before creating a session

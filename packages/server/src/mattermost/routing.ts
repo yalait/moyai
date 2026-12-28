@@ -12,7 +12,7 @@ import { pickerReply, type ChatPicker } from "./pickers.js"
 
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
-  "Choose a setting with private buttons or numbered reactions. Search your models with `!model ?part-of-name` in a DM.",
+  "Choose a setting in a private menu, then press Save. Numbered reactions apply immediately. Filter models with `!model ?part-of-name` in a DM.",
   "For tool approvals, review the request in Moyai or use Approve once / Deny in the bot’s DM.",
   "`!post-to <channel-id>[/<thread-id>] <task>` permits one post or thread reply. `!start-thread <channel-id> <task>` opens a new session there.",
   "In a DM with tools enabled, ask to list shared channels, find a member by username, or read and search a shared channel.",
