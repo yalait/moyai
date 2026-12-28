@@ -3,7 +3,7 @@ import { defineChatSurface } from "../agentchat/definition.js"
 export const mattermostDefinition = defineChatSurface({
   id: "mattermost",
   displayName: "Mattermost",
-  capabilities: { ephemeral: false, threadStatus: "typing", editMessages: true },
+  capabilities: { ephemeral: false, threadStatus: "typing", editMessages: true, organizationSteering: "opt-in" },
   replyStyle: ({ delivery }) => [
     "Reply concisely in plain Markdown. Do not use Slack-specific syntax.",
     delivery === "thread"

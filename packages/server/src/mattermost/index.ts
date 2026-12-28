@@ -95,6 +95,7 @@ export class MattermostChat extends AgentChatSurface {
               allowed: async () => sender.linkId === opening.linkId && sender.senderId === message.sender.id
                 && await client.postAccess(message.ref.conversation, sender.senderId, signal) === "allowed",
             } : routing.route(message, sender),
+            onSession: (session, owner) => routing.steering.bound(message, session, owner),
             turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
             progress: activity?.update,
             onDecision: reason => {

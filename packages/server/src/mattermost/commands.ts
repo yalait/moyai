@@ -5,9 +5,10 @@ import { parseSessionCommand, type ChatSessions, type SessionCommand } from "../
 import { goalCommand, setSessionModel } from "../agentchat/session-actions.js"
 import type { ChatSwitch, SessionCatalog } from "../agentchat/session-catalog.js"
 import type { AgentChatConfig, AgentChatDeps } from "../agentchat/surface.js"
-import type { AgentChatMessage, AgentChatReply } from "../agentchat/types.js"
+import type { AgentChatMessage, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import { pickerReply, type Setting } from "./pickers.js"
+import type { MattermostSteering } from "./steering.js"
 
 const help = [
   "`!harness [agent] [model-id]` (or `!agent`) · `!model [model-id]` · `!effort [level|default]`",
@@ -66,7 +67,7 @@ export class MattermostCommands {
   private readonly profiles: ProfileStore
   constructor(private readonly store: Store, private readonly config: AgentChatConfig,
     private readonly sessions: ChatSessions, private readonly messages: WorkspaceMessages,
-    private readonly deps: AgentChatDeps, private readonly catalog: SessionCatalog) {
+    private readonly deps: AgentChatDeps, private readonly catalog: SessionCatalog, private readonly steering: MattermostSteering) {
     this.profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
   }
 
@@ -101,7 +102,8 @@ export class MattermostCommands {
     return selection
   }
 
-  private async apply(owner: SenderProfile, session: Session, selection: Selection, installation: string, conversation: string) {
+  private async apply(owner: SenderProfile, session: Session, selection: Selection, ref: ConversationRef) {
+    const { installation } = ref
     const { harnessId, modelId } = selection
     if (await this.messages.profileId(installation, owner.senderId) !== owner.linkId) return "Your account link changed. Try again."
     if (!harnessId || harnessId === session.harnessId) {
@@ -111,7 +113,8 @@ export class MattermostCommands {
     const linked = await this.sessions.switchHarness({ sessionId: session.id, userId: owner.account.userId,
       harnessId, modelId, loginRevision: owner.account.revision })
     const moved = await this.messages.rebindConversation(installation, owner.senderId, owner.account.userId,
-      conversation, session.id, linked.id)
+      ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation, session.id, linked.id,
+      ref.thread ? tx => this.steering.move(tx, ref, owner, session.id, linked.id) : undefined)
     return moved ? `Continuing in a linked session. ${describe(linked)}` : "The conversation changed. Open the linked session in Moyai."
   }
 
@@ -160,8 +163,7 @@ export class MattermostCommands {
         if (!selection) return
         if (!await this.store.recordWebhookDelivery(receipt, "mattermost")) return null
         if (typeof selection === "string") return selection
-        const conversation = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
-        return this.apply(owner, session, selection, ref.installation, conversation)
+        return this.apply(owner, session, selection, ref)
       },
     }
   }
@@ -204,7 +206,7 @@ export class MattermostCommands {
         }
         if (!session) return undefined // openingSettings chooses before creating a session
         const selection = await this.select(command, owner, ref.direct, session.modelId)
-        return typeof selection === "string" ? selection : this.apply(owner, session, selection, ref.installation, conversation)
+        return typeof selection === "string" ? selection : this.apply(owner, session, selection, ref)
       }
       if (!session) return "Start a session first. Send `!help` for commands."
       if (action === "effort") return this.effort(owner, session, command.effort ?? "")

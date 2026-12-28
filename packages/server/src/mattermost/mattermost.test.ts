@@ -100,6 +100,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   const edits: string[] = []
   const buttons = new Map<string, Parameters<MattermostClient["setActions"]>[1]>()
   const interaction = { enabled: true }
+  const teammate = { roles: "system_user", remote_id: "", removed: "", beforeLookup: async () => {} }
   const history: Record<string, Post> = {}
   const requests: string[] = []
   const reactions: { post_id: string; user_id: string; emoji_name: string }[] = []
@@ -117,6 +118,11 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     if (path === "/channels/c1" || path === "/channels/dm") return answer({ id: path.split("/")[2], type: path.endsWith("dm") ? "D" : "O" })
     if (path.startsWith("/channels/") && path.endsWith("/posts") && url.searchParams.has("since")) return answer({ posts: history })
     if (path === "/users/username/colleague") return answer({ id: "u2", username: "colleague" })
+    if (path === "/users/u2") {
+      await teammate.beforeLookup()
+      return answer({ id: "u2", roles: teammate.roles, remote_id: teammate.remote_id })
+    }
+    if (path === `/channels/c1/members/${teammate.removed}`) return res.writeHead(404).end()
     if (/^\/channels\/c1\/members\/(u1|u2|bot)$/.test(path)) return answer({ channel_id: "c1", user_id: path.split("/").at(-1) })
     if (path === "/channels/dm/members/u1") return answer({ channel_id: "dm", user_id: "u1" })
     if (path === "/posts/root/thread") return answer({ posts: history })
@@ -227,7 +233,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     (await app.inject({ method: "POST", url: "/hooks/mattermost/actions",
       payload: { post_id, user_id, channel_id, context: { token, selected_option } } })).json()
   return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions,
-    reactions, react, responses, buttons, interaction, click }
+    reactions, react, responses, buttons, interaction, click, teammate }
 }
 
 test("Workspace bot settings require permission, verify before saving and never return credentials", async t => {
@@ -338,7 +344,7 @@ test("link and unlink via socket DMs without an inbound HTTP hook", async t => {
   const { app, link, send, sent } = await harness(t)
   assert.equal((await app.inject({ method: "POST", url: "/hooks/mattermost/messages" })).statusCode, 404)
   await link()
-  assert.deepEqual((await app.inject("/api/integrations/mattermost")).json(), { available: true, linked: true })
+  assert.deepEqual((await app.inject("/api/integrations/mattermost")).json(), { available: true, linked: true, allowOrganization: false })
   send(post("unlink1", "unlink", { channel_id: "dm" }))
   await until(() => sent.length === 2, "unlink reply")
   assert.equal((await app.inject("/api/integrations/mattermost")).json().linked, false)
@@ -859,7 +865,7 @@ test("switching an existing session rebinds the DM; typing goes over the origina
   await until(() => h.socketActions.some(event => event.action === "user_typing"), "typing")
 })
 
-test("sleep, explicit steering and revocation stay inside one authorized thread", async t => {
+async function sharedThread(t: TestContext, otherTeam?: string) {
   const h = await harness(t)
   await h.link()
   const installation = (await h.chat.currentInstallation())!
@@ -868,7 +874,7 @@ test("sleep, explicit steering and revocation stay inside one authorized thread"
   await until(() => h.sent.length === 2, "second link")
   const code = /`(u2\.[0-9a-f]{32})`/.exec(h.sent[1].message)?.[1]
   assert.ok(code)
-  await h.chat.messages.link(installation, code, { id: "other", subject: "other", teamId: owner.account.teamId }, false)
+  await h.chat.messages.link(installation, code, { id: "other", subject: "other", teamId: otherTeam ?? owner.account.teamId }, false)
   const ask = async (id: string, text: string, user = "u1") => {
     const before = h.sent.length
     h.send(post(id, text, { root_id: id === "root" ? "" : "root", user_id: user }))
@@ -876,6 +882,17 @@ test("sleep, explicit steering and revocation stay inside one authorized thread"
     return h.sent.at(-1)!.message
   }
   await ask("root", "@moyai work")
+  const policy = async (allowOrganization: boolean) => {
+    const response = await h.app.inject({ method: "PATCH", url: "/api/integrations/mattermost/preferences", payload: { allowOrganization } })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal((await h.app.inject("/api/integrations/mattermost")).json().allowOrganization, allowOrganization)
+  }
+  return { ...h, ask, policy }
+}
+
+test("sleep, explicit steering and revocation stay inside one authorized thread", async t => {
+  const h = await sharedThread(t)
+  const { ask } = h
   assert.match(await ask("sleep", "@moyai sleep"), /Paused/)
   h.send(post("ignored", "not a turn", { root_id: "root" }))
   assert.match(await ask("resume", "@moyai continue"), /answer 2/)
@@ -891,6 +908,96 @@ test("sleep, explicit steering and revocation stay inside one authorized thread"
   await ask("final", "continue")
   assert.equal(h.starts.length, 4)
   assert.match(h.starts[3].prompt, /continue/)
+})
+
+test("organization steering is opt-in, prompt-only and never revives grants after returning to Only me", async t => {
+  const h = await sharedThread(t)
+  const reply = (id: string, text: string) => h.send(post(id, text, { root_id: "root", user_id: "u2" }))
+  reply("private", "@moyai do not fork the owner's thread")
+  assert.match(await h.ask("grant", "!allow @colleague"), /can now steer/)
+  assert.equal(h.starts.length, 1)
+  await h.policy(true)
+  assert.match(await h.ask("revoke", "!revoke @colleague"), /Switch to Only me/)
+  reply("command", "!new")
+  reply("switch", "switch my model to other-model")
+  assert.match(await h.ask("shared", "refine that answer", "u2"), /answer 2/)
+  assert.equal(h.starts[1].sessionId, h.starts[0].sessionId)
+  assert.equal(h.starts[1].initiator?.userId, "other")
+  assert.equal(h.starts[1].message?.source.ownerId, "u1")
+  assert.equal(h.starts[1].interactive, false)
+  await h.policy(false)
+  reply("expired", "old grant must not work")
+  assert.match(await h.ask("owner", "continue"), /answer 3/)
+  assert.equal(h.starts.length, 3)
+  assert.match(await h.ask("grant2", "!allow @colleague"), /can now steer/)
+  assert.match(await h.ask("again", "now allowed", "u2"), /answer 4/)
+})
+
+test("organization steering follows a linked harness but never a detached session", async t => {
+  const h = await sharedThread(t)
+  await h.policy(true)
+  const first = (await h.store.getSession(h.starts[0].sessionId))!
+  const next = first.harnessId === "codex" ? "claude-code" : "codex"
+  assert.match(await h.ask("switch", `!harness ${next} example-model`), /linked session/)
+  await h.ask("linked", "continue on the new harness", "u2")
+  assert.notEqual(h.starts[1].sessionId, first.id)
+  assert.equal((await h.store.getSession(h.starts[1].sessionId))?.harnessId, next)
+  assert.match(await h.ask("detach", "!new"), /new session/)
+  h.send(post("stale", "@moyai resume that", { root_id: "root", user_id: "u2" }))
+  await h.ask("restart", "@moyai fresh task")
+  assert.equal(h.starts.length, 3)
+  assert.match(h.starts[2].prompt, /fresh task/)
+})
+
+test("organization steering rechecks both memberships, local identity and the policy before admission", async t => {
+  const h = await sharedThread(t)
+  await h.policy(true)
+  const denied = async (id: string) => {
+    const count = h.starts.length
+    h.send(post(id, "not allowed", { root_id: "root", user_id: "u2" }))
+    await h.ask(`${id}owner`, "continue")
+    assert.equal(h.starts.length, count + 1)
+    assert.equal(h.starts.at(-1)!.initiator?.userId, h.starts[0].initiator?.userId)
+  }
+  h.teammate.removed = "u1"
+  await denied("ownerleft")
+  h.teammate.removed = "u2"
+  await denied("senderleft")
+  h.teammate.removed = ""
+  h.teammate.roles = "system_guest"
+  await denied("guest")
+  h.teammate.roles = "system_user"
+  h.teammate.remote_id = "remote"
+  await denied("remote")
+  h.teammate.remote_id = ""
+  h.teammate.beforeLookup = async () => {
+    await h.policy(false)
+    await h.policy(true)
+  }
+  await denied("rotated")
+  assert.ok(h.requests.includes("/users/u2"))
+})
+
+test("a linked member of a different Moyai team cannot steer even with organization access", async t => {
+  const h = await sharedThread(t, "outside")
+  await h.policy(true)
+  h.send(post("cross", "unrelated", { root_id: "root", user_id: "u2" }))
+  assert.match(await h.ask("owner", "continue"), /answer 2/)
+  assert.equal(h.starts.length, 2)
+  assert.equal(h.requests.includes("/users/u2"), false)
+})
+
+test("Mattermost preferences require a link and accept only the steering flag", async t => {
+  const h = await harness(t)
+  const patch = (payload: Record<string, unknown>) => h.app.inject({
+    method: "PATCH", url: "/api/integrations/mattermost/preferences", payload,
+  })
+  assert.equal((await patch({ allowOrganization: true })).statusCode, 409)
+  await h.link()
+  for (const body of [{}, { allowOrganization: "yes" }, { allowOrganization: true, allowChannelTools: true }]) {
+    assert.equal((await patch(body)).statusCode, 400)
+  }
+  assert.equal((await h.app.inject("/api/integrations/mattermost")).json().allowOrganization, false)
 })
 
 test("!post-to is a command, not a prompt, when tools are disabled or the destination is missing", async t => {

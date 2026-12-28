@@ -26,6 +26,8 @@ export interface AgentChatDefinition {
     /** How progress shows while a turn runs. "typing" calls showTyping on a timer. */
     threadStatus: "native" | "typing" | "none"
     editMessages: boolean
+    /** Expose thread steering preferences only for surfaces that enforce them. */
+    organizationSteering?: "opt-in" | "opt-out"
   }
   /** Platform rules appended after the shared chat instructions, for example its markup. */
   replyStyle(context: ReplyContext): string[]

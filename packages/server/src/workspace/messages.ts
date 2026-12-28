@@ -208,7 +208,7 @@ interface SenderLink {
   account?: LinkedAccount
   allowTools?: boolean
   allowChannelTools?: boolean
-  /** Unset counts as allowed: organization steering is on unless the owner turns it off. */
+  /** Unset uses the channel default, including links created before steering was supported. */
   allowOrganization?: boolean
   policyId?: string
   profileLink?: ProfileLink
@@ -216,7 +216,7 @@ interface SenderLink {
   signInPrompt?: { nonce: string; responseUrl: string }
 }
 
-// Carry over the steering choice only for the same Slack sender and Moyai
+// Carry over the steering choice only for the same chat sender and Moyai
 // account. New link IDs still invalidate per-thread grants and queued input.
 function steeringPreference(previous: SenderLink, account: LinkedAccount) {
   return previous.account?.userId === account.userId && previous.account.teamId === account.teamId
@@ -241,7 +241,7 @@ export class WorkspaceMessages {
   private readonly defaultModel: string
 
   constructor(
-    private readonly channel: { id: ChatSurfaceId; name: string },
+    private readonly channel: { id: ChatSurfaceId; name: string; organizationOptIn?: boolean },
     private readonly store: Store,
     private readonly config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig,
     private readonly sessions: WorkspaceSessions,
@@ -254,6 +254,10 @@ export class WorkspaceMessages {
     this.profiles = new ProfileStore(store, this.box)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
+  }
+
+  private allowsOrganization(value?: boolean) {
+    return value ?? !this.channel.organizationOptIn
   }
 
   // Codes travel only from the bot DM to an authenticated browser. Consume once
@@ -278,7 +282,7 @@ export class WorkspaceMessages {
         allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
-    return { allowOrganization: allowOrganization !== false, sender }
+    return { allowOrganization: this.allowsOrganization(allowOrganization), sender }
   }
 
   private sender(key: string, raw: string | null) {
@@ -322,7 +326,7 @@ export class WorkspaceMessages {
     }
     return {
       senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
-      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
+      allowOrganization: this.allowsOrganization(link.allowOrganization), policyId: link.policyId ?? link.linkId,
     }
   }
 
@@ -359,7 +363,7 @@ export class WorkspaceMessages {
     return {
       senderId, linkId: link.linkId, account: { ...next, revision: healed.revision },
       allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
-      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
+      allowOrganization: this.allowsOrganization(link.allowOrganization), policyId: link.policyId ?? link.linkId,
     }
   }
 
@@ -401,7 +405,7 @@ export class WorkspaceMessages {
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
         allowTools: link.allowTools === true, allowChannelTools: link.allowChannelTools === true,
-        allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
+        allowOrganization: this.allowsOrganization(link.allowOrganization), policyId: link.policyId ?? link.linkId,
       }
     }
     return match
@@ -422,16 +426,16 @@ export class WorkspaceMessages {
   async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,
     changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) {
     const profile = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId })
-    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError("Link your Slack profile first.", 409)
+    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError(`Link your ${this.channel.name} profile first.`, 409)
     const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
     await this.store.updateGatewayGrant(key, async raw => {
       const link = this.sender(key, raw)
-      if (link?.linkId !== profile.linkId) throw new WorkspaceError("Your Slack profile changed. Refresh and try again.", 409)
+      if (link?.linkId !== profile.linkId) throw new WorkspaceError(`Your ${this.channel.name} profile changed. Refresh and try again.`, 409)
       if (changes.allowChannelTools !== undefined && changes.allowChannelTools !== !!link.allowChannelTools) {
         link.linkId = randomUUID()
         link.allowChannelTools = changes.allowChannelTools
       }
-      if (changes.allowOrganization !== undefined && changes.allowOrganization !== (link.allowOrganization !== false)) {
+      if (changes.allowOrganization !== undefined && changes.allowOrganization !== this.allowsOrganization(link.allowOrganization)) {
         link.policyId = randomUUID()
         link.allowOrganization = changes.allowOrganization
       }
