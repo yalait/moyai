@@ -98,7 +98,7 @@ export class MattermostRouting {
     }
     if (command.action === "access") {
       if (!thread || ref.direct) return "Use this command in a channel thread."
-      return this.steering.change(ref, sender, command.op, command.args)
+      return this.steering.change(message, sender, command.op, command.args)
     }
     return this.commands.route(message, sender, command, help)
   }
