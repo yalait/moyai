@@ -861,6 +861,8 @@ test("!post-to is a command, not a prompt, when tools are disabled or the destin
   const dm = dmDriver(h)
   assert.match(await dm("!post-to"), /channel-id/)
   assert.match(await dm(`!post-to ${"x".repeat(26)} share the summary`), /Enable tools/)
+  assert.match(await dm(`!start-thread ${"x".repeat(26)} start a session`), /Enable tools/)
+  assert.match(await dm(`!start-thread ${"x".repeat(26)}/${"y".repeat(26)} invalid`), /channel-id/)
   assert.equal(h.starts.length, 0)
 })
 
@@ -921,9 +923,42 @@ test("agent tools only expose the caller's thread, recheck permissions and refus
   h.history.wrong = post("wrong", "secret answer", { root_id: "root", channel_id: "wrong" })
   h.history.old = post("old", "secret answer", { root_id: "root", delete_at: 10 })
   assert.deepEqual((await turn.history("ANSWER")).map(x => x.id), ["good"])
+  await assert.rejects(turn.history(undefined, "wrong", "root"))
   await turn.send("one explicit post")
   await assert.rejects(turn.send("duplicate"))
   allowed = false
   await assert.rejects(turn.history())
   assert.equal(h.sent.filter(p => p.message === "one explicit post").length, 1)
+})
+
+test("only an approved root receives a reply; an agent-created thread has its own session and no posting authority", async t => {
+  const h = await harness(t)
+  await h.link()
+  await dmDriver(h)("open a DM session")
+  const session = (await h.store.getSession(h.starts[0].sessionId))!
+  const source = { ...h.starts[0].message!.source, mattermostTarget: "c1" }
+  const linkedSender = h.chat.messages.linkedSender.bind(h.chat.messages)
+  h.chat.messages.linkedSender = async (...args) => {
+    const owner = await linkedSender(...args)
+    return owner && { ...owner, allowTools: true }
+  }
+  const tools = h.chat.tools
+  h.history.root = post("root", "original")
+  h.history.other = post("other", "private", { channel_id: "wrong" })
+  await assert.rejects(tools.forTurn(session, "reply", { ...source, mattermostRoot: "other" })!.send("no"))
+  await tools.forTurn(session, "reply", { ...source, mattermostRoot: "root" })!.send("answer")
+  assert.equal(h.sent.find(p => p.message === "answer")?.root_id, "root")
+
+  const opening = tools.forTurn(session, "new-thread", { ...source, mattermostStart: "true" })!
+  const result = await opening.send("!new")
+  assert.ok("sessionStarted" in result && result.sessionStarted)
+  await assert.rejects(opening.send("again"))
+  await until(() => h.sent.some(p => p.root_id === result.id), "new session replies under the opening post")
+  assert.notEqual(h.starts[1].sessionId, session.id)
+  assert.match(h.starts[1].prompt, /from an agent starting a thread.*\n!new/)
+  const child = (await h.store.getSession(h.starts[1].sessionId))!
+  assert.equal(tools.forTurn(child, "child", h.starts[1].message!.source), undefined)
+  h.send(post("follow", "next question", { root_id: result.id }))
+  await until(() => h.starts.length === 3, "owner follows up without a mention")
+  assert.equal(h.starts[2].sessionId, child.id)
 })

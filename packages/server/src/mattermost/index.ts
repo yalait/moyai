@@ -3,6 +3,7 @@ import type pg from "pg"
 import { AgentChatSurface, type AgentChatConfig, type AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage, AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
+import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { MattermostApiError, MattermostClient, type MattermostSettings } from "./client.js"
 import { mattermostDefinition } from "./definition.js"
@@ -44,7 +45,8 @@ export class MattermostChat extends AgentChatSurface {
   }
 
   constructor(settings: MattermostSettings | undefined, store: Store, private readonly config: AgentChatConfig,
-    private readonly sessions: WorkspaceSessions, private readonly deps: AgentChatDeps = {}, private readonly pool?: pg.Pool) {
+    private readonly sessions: WorkspaceSessions, private readonly deps: AgentChatDeps = {}, private readonly pool?: pg.Pool,
+    private readonly connectors?: ConnectorOAuth) {
     super(mattermostDefinition, store, config, sessions, deps)
     this.workspace = new MattermostWorkspace(store, this.box, config.sessionSecret, settings)
   }
@@ -54,7 +56,6 @@ export class MattermostChat extends AgentChatSurface {
     const controller = new AbortController()
     const { signal } = controller
     const client = new MattermostClient(settings)
-    const tools = new MattermostTools(store, this.messages, client, () => this.currentInstallation(), signal)
     const routing = new MattermostRouting(store, config, sessions, this.messages, deps, client, signal)
     const pickers = new MattermostPickers(client, (message, { scope, action }) => this.handleMessage(message, {
       linkId: scope.linkId,
@@ -73,7 +74,7 @@ export class MattermostChat extends AgentChatSurface {
     }))
     // The inbound ref is passed through AgentChat unchanged, even for two turns in the same thread.
     const progress = new WeakMap<ConversationRef, ReturnType<typeof postProgress>>()
-    const receiver: MattermostReceiver = new MattermostReceiver(settings, client, store, pool, async message => {
+    const receive = async (message: AgentChatMessage, opening?: { linkId: string; queued(): void }) => {
       if (message.text) {
         const bot = receiver.bot
         const activity = bot?.installation === message.ref.installation
@@ -81,10 +82,21 @@ export class MattermostChat extends AgentChatSurface {
         if (activity) progress.set(message.ref, activity)
         try {
           return await this.handleMessage(message, {
-            route: sender => routing.route(message, sender),
+            // An agent-authored opening is not a user command or permission to post again.
+            linkId: opening?.linkId,
+            route: async sender => opening ? {
+              owner: sender, disableTools: true, source: { agentAuthored: "true" },
+              allowed: async () => sender.linkId === opening.linkId && sender.senderId === message.sender.id
+                && await client.postAccess(message.ref.conversation, sender.senderId, signal) === "allowed",
+            } : routing.route(message, sender),
             turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
             progress: activity?.update,
-            onDecision: reason => { if (reason === "turn_queued") activity?.start() },
+            onDecision: reason => {
+              if (reason === "turn_queued") {
+                opening?.queued()
+                activity?.start()
+              }
+            },
             loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
               ? () => this.threadContext(message, client, receiver, signal) : undefined,
             loadUploads: message.files.length ? sender => stageFiles(client, store, message, sender, signal) : undefined,
@@ -97,7 +109,16 @@ export class MattermostChat extends AgentChatSurface {
       }
       await this.deliverReply(`mattermost:hint:${message.ref.installation}:${message.id}`, message.ref,
         "Send a text question, attach a file, or send `!help`.")
-    }, pickers)
+    }
+    const receiver: MattermostReceiver = new MattermostReceiver(settings, client, store, pool, receive, pickers)
+    const tools = new MattermostTools(store, this.messages, client, () => this.currentInstallation(), signal,
+      (installation, senderId, linkId, channel, root, text) => new Promise<boolean>(resolve => {
+        // Wait for admission, not for the new session to finish its first run.
+        void receive({
+          id: root, ref: { surface: "mattermost", installation, conversation: channel, thread: root, direct: false },
+          sender: { id: senderId }, text, mentioned: true, intent: "mention", files: [], receivedAt: Date.now(),
+        }, { linkId, queued: () => resolve(true) }).then(() => resolve(false), () => resolve(false))
+      }), this.connectors)
     const running = receiver.run(signal).catch(() => console.warn("Mattermost receiver stopped"))
     return { settings, controller, client, receiver, tools, pickers, progress, running }
   }

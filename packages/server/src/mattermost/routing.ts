@@ -12,7 +12,8 @@ import type { MattermostClient } from "./client.js"
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
   "React with a number to choose a setting. Search your models with `!model ?part-of-name` in a DM.",
-  "`!post-to <channel-id> <task>` permits one message to a channel you share with the bot.",
+  "`!post-to <channel-id>[/<thread-id>] <task>` permits one post or thread reply. `!start-thread <channel-id> <task>` opens a new session there.",
+  "In a DM with tools enabled, ask to list shared channels, find a member by username, or read and search a shared channel.",
   "DM: `!files` lists uploads, published documents, images and videos. `!file <number>` sends one.",
   "DM: `!bot` lists your bots, `!bot <id>` starts one.",
   "DM: `!sync <session-id>` connects your web session. `!new` stops sharing.",
@@ -74,15 +75,18 @@ export class MattermostRouting {
         return route.configure?.(session)
       } }
     }
-    if (command.action === "post-to") {
-      const destination = /^([a-z0-9]{26})\s+\S/i.exec(command.args)?.[1]
-      if (!destination) return "Use `!post-to <channel-id> <task>`."
+    if (command.action === "post-to" || command.action === "start-thread") {
+      const match = /^([a-z0-9]{26})(?:\/([a-z0-9]{26}))?\s+\S/i.exec(command.args)
+      const start = command.action === "start-thread"
+      if (!match || (start && match[2])) return `Use \`!${command.action} <channel-id> <task>\`.`
+      const [, destination, root] = match
       if (!(ref.direct ? sender.allowTools : sender.allowChannelTools)) return "Enable tools for this conversation in Moyai first."
       const access = await this.client.postAccess(destination, sender.senderId, this.signal).catch(() => undefined)
       if (!access) return "Could not check Mattermost access. Try again later."
-      if (access === "bot_not_in_channel") return "Invite the bot to this channel before using `!post-to`."
+      if (access === "bot_not_in_channel") return "Invite the bot to this channel first."
       if (access !== "allowed") return "Choose a channel you and the bot both belong to."
-      return { owner: sender, source: { mattermostTarget: destination },
+      return { owner: sender, source: { mattermostTarget: destination,
+        ...(root && { mattermostRoot: root }), ...(start && { mattermostStart: "true" }) },
         configure: async session => session?.botId ? "Send `!new` first. Bot sessions cannot post to other channels." : undefined }
     }
     if (message.intent === "reply" && !await this.messages.conversationSession(installation, sender.senderId, sender.account.userId, conversation)) return

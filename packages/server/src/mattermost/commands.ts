@@ -22,6 +22,7 @@ type Command = SessionCommand | { action: "new"; args: string }
 type RoutingCommand =
   | { action: "access"; op: "allow" | "revoke" | "sleep"; args: string }
   | { action: "post-to"; args: string }
+  | { action: "start-thread"; args: string }
   | { action: "file"; args: string }
   | { action: "bot"; args: string }
   | { action: "sync"; args: string }
@@ -36,7 +37,7 @@ export function parseMattermostCommand(text: string, mentioned: boolean): Comman
     case "allow": case "revoke": case "sleep":
       return { action: "access", op: action, args }
     case "files": return { action: "file", args }
-    case "new": case "post-to": case "file": case "bot": case "sync":
+    case "new": case "post-to": case "start-thread": case "file": case "bot": case "sync":
       return { action, args }
     case "model":
       if (args.startsWith("?")) return { action, modelId: args }
