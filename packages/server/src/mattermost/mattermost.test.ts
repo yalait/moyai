@@ -937,6 +937,65 @@ test("!bot runs only the linked user's enabled non-incognito bot through the sha
   assert.match(await dm("!new"), /new session/)
 })
 
+test("!bot in an existing DM only switches sessions on a valid, idle selection", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("original task")
+  const original = (await h.store.getSession(h.starts[0].sessionId))!
+  const now = new Date().toISOString()
+  const bot = await h.store.upsertBot(BotSchema.parse({
+    id: "mine", ownerId: original.userId, name: "Research", harnessId: "codex",
+    modelId: "other-model", enabled: true, createdAt: now, updatedAt: now,
+  }))
+  const menu = async () => {
+    assert.match(await dm("!bot"), /start a new session/)
+    const post = `out${h.sent.length}`
+    await until(() => h.buttons.has(post), "active session bot picker")
+    const [button] = h.buttons.get(post)!
+    assert.equal(button.name, bot.name)
+    return () => h.click(post, button.integration.context.token)
+  }
+  const disabled = await menu()
+  await h.store.upsertBot({ ...bot, enabled: false })
+  await disabled()
+  assert.match(h.sent.at(-1)!.message, /unavailable/)
+  await h.store.upsertBot(bot)
+  const busy = await menu()
+  const unfinished = t.mock.method(h.store, "hasUnfinishedRun", async () => true)
+  await busy()
+  unfinished.mock.restore()
+  assert.match(h.sent.at(-1)!.message, /current task/)
+  await dm("still here")
+  assert.equal(h.starts[1].sessionId, original.id)
+  const select = await menu()
+  await select()
+  assert.match(h.sent.at(-1)!.message, /Connected to bot/)
+  assert.equal(h.starts.length, 2)
+  await dm("research task")
+  const next = (await h.store.getSession(h.starts[2].sessionId))!
+  assert.notEqual(next.id, original.id)
+  assert.equal(next.botId, bot.id)
+  assert.ok(await h.store.getSession(original.id))
+
+  const stale = await menu()
+  await dm("!new")
+  await dm("another task")
+  await stale()
+  assert.match(h.sent.at(-1)!.message, /Session changed/)
+  await dm("continue")
+  assert.equal(h.starts[4].sessionId, h.starts[3].sessionId)
+})
+
+test("!bot without personal bots explicitly offers harness buttons instead", async t => {
+  const h = await harness(t)
+  await h.link()
+  assert.match(await dmDriver(h)("!bot"), /No available personal bots.*\n.*!harness/)
+  await until(() => h.buttons.has("out2"), "alternative harness picker")
+  assert.ok(h.buttons.get("out2")!.some(button => button.name === "codex"))
+  assert.equal(h.starts.length, 0)
+})
+
 test("agent tools only expose the caller's thread, recheck permissions and refuse a second send", async t => {
   const h = await harness(t)
   await h.link()

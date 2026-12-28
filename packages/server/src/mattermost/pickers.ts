@@ -20,7 +20,8 @@ export function isSessionPicker(card?: AgentChatCard): card is ChatPicker {
 export function pickerReply(scope: ChatPicker["scope"], action: Setting, title: string,
   values: string[], label: (value: string) => string): AgentChatReply {
   const options = values.slice(0, numbers.length).map(id => ({ id, label: label(id) }))
-  const lines = [title, ...options.map((option, i) => `${i + 1}. ${option.label}`)]
+  const lines = [title, ...options.map(({ id, label }, i) =>
+    `${i + 1}. ${action === "bot" ? `\`!bot ${id}\` — ` : ""}${label}`)]
   if (values.length > options.length) {
     lines.push(action === "model" ? "Filter with `!model ?part-of-name`." : `More: ${values.slice(options.length, 30).join(", ")}`)
   }

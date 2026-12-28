@@ -29,7 +29,7 @@ export class MattermostActions {
     private readonly pickers: MattermostPickers, private readonly publicUrl: string, private readonly signal: AbortSignal) {}
 
   private button(key: string, id: string, name: string, action: Action, style = "default") {
-    return { id, name, style, integration: { url: this.publicUrl + actionPath, context: { token: this.box.seal(key, action) } } }
+    return { id, type: "button", name, style, integration: { url: this.publicUrl + actionPath, context: { token: this.box.seal(key, action) } } }
   }
 
   async approval(ref: ConversationRef, dm: string, post: string, owner: Owner, runId: string, approvalId: string) {

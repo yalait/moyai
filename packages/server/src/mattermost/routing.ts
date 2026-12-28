@@ -8,7 +8,7 @@ import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMe
 import { MattermostCommands, parseMattermostCommand } from "./commands.js"
 import { sessionFiles } from "./files.js"
 import type { MattermostClient } from "./client.js"
-import { pickerReply } from "./pickers.js"
+import { pickerReply, type ChatPicker } from "./pickers.js"
 
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
@@ -34,7 +34,8 @@ export class MattermostRouting {
     this.box = new SecretBox(config.sessionSecret)
   }
 
-  async route(message: AgentChatMessage, sender: SenderProfile): Promise<ConversationRoute | string | undefined> {
+  async route(message: AgentChatMessage, sender: SenderProfile,
+    botSelection?: ChatPicker["scope"]): Promise<ConversationRoute | string | undefined> {
     const { ref, text } = message
     const command = parseMattermostCommand(text, message.mentioned)
     const { installation, conversation: channel, thread } = ref
@@ -96,6 +97,17 @@ export class MattermostRouting {
     if (!await this.store.recordWebhookDelivery(`mattermost:command:${installation}:${message.id}`, "mattermost")) return
     if (command.action === "bot") {
       if (!ref.direct) return "Use your personal bots in a DM."
+      if (botSelection?.sessionId) {
+        if (sender.senderId !== botSelection.senderId || sender.linkId !== botSelection.linkId) return
+        const current = await this.messages.conversationSession(installation, sender.senderId, sender.account.userId, conversation)
+        const stale = "Session changed. Send `!bot` for a fresh menu."
+        if (current?.id !== botSelection.sessionId || current.modelId !== botSelection.modelId
+          || current.teamId !== sender.account.teamId) return stale
+        if (!await this.ownedBot(sender, command.args)) return "That bot is unavailable."
+        if (await this.store.hasUnfinishedRun(current.id)) return "Wait for the current task to finish, then send `!bot` again."
+        // Only a confirmed menu choice may replace the binding, never a typed command or a stale click.
+        if (this.signal.aborted || !await this.messages.detachConversation(installation, sender, conversation, current.id)) return stale
+      }
       return this.botRoute(sender, command.args)
     }
     if (command.action === "file") {
@@ -152,10 +164,19 @@ export class MattermostRouting {
         if (!id) {
           const bots = (await this.store.listBots()).filter(bot =>
             bot.ownerId === owner.account.userId && bot.enabled && !bot.incognito)
-          if (!bots.length) return "No available personal bots."
-          if (session) return "Send `!new` before starting a bot session.\n" + bots.slice(0, 30).map(bot => `\`!bot ${bot.id}\` — ${bot.name}`).join("\n")
-          return pickerReply({ senderId: owner.senderId, linkId: owner.linkId }, "bot", "Choose a personal bot:",
-            bots.map(bot => bot.id), id => `\`!bot ${id}\` — ${bots.find(bot => bot.id === id)!.name}`)
+          const scope = { senderId: owner.senderId, linkId: owner.linkId, sessionId: session?.id, modelId: session?.modelId }
+          if (!bots.length) {
+            const empty = "No available personal bots. Create or enable one in Moyai."
+            if (session?.botId) return empty
+            const { enabled } = await this.catalog.harnessCatalog(owner.account)
+            if (!enabled.length) return empty
+            return pickerReply(scope, "harness", `${empty}\nTo choose a harness instead (\`!harness\`):`,
+              enabled.map(h => h.id), id => `\`${id}\``)
+          }
+          const title = session
+            ? "Choose a personal bot to start a new session. Your current session will stay in Moyai."
+            : "Choose a personal bot:"
+          return pickerReply(scope, "bot", title, bots.map(bot => bot.id), id => bots.find(bot => bot.id === id)!.name)
         }
         if (session) return "Send `!new` before starting a bot session."
       },
