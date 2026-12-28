@@ -7,6 +7,9 @@ import type { ConnectionSettings } from "./settings.js"
 
 export type MattermostSettings = NonNullable<AppConfig["mattermost"]>
 const channel = z.object({ id, type: channelType })
+const namedChannel = channel.extend({
+  name: z.string().optional(), display_name: z.string().optional(), delete_at: z.number().optional(),
+})
 const page = z.object({ posts: z.record(postSchema) })
 const segment = (value: string) => encodeURIComponent(id.parse(value))
 
@@ -52,6 +55,25 @@ export class MattermostClient {
 
   channels(botId: string, signal: AbortSignal) {
     return this.request(`/users/${segment(botId)}/channels`, z.array(channel), signal)
+  }
+
+  async sharedChannels(userId: string, query: string, cursor: number, signal: AbortSignal) {
+    const bot = await this.identify(signal)
+    const rooms = await this.request(`/users/${segment(bot.id)}/channels`, z.array(namedChannel), signal)
+    // Page through the bot's rooms, never the user's private channel directory.
+    const candidates = rooms.filter(room => !room.delete_at && (room.type === "O" || room.type === "P"))
+      .sort((a, b) => a.id.localeCompare(b.id))
+    const slice = candidates.slice(cursor, cursor + 24)
+    const channels = []
+    for (let i = 0; i < slice.length; i += 4) {
+      const group = slice.slice(i, i + 4).filter(room =>
+        !query || [room.name, room.display_name].some(value => value?.toLowerCase().includes(query.toLowerCase())))
+      const visible = await Promise.all(group.map(room => this.isMember(room.id, userId, signal)))
+      for (const [index, room] of group.entries()) {
+        if (visible[index]) channels.push({ id: room.id, name: room.name, displayName: room.display_name })
+      }
+    }
+    return { channels, nextCursor: cursor + slice.length < candidates.length ? cursor + slice.length : undefined }
   }
 
   async directChannel(botId: string, senderId: string, signal: AbortSignal) {
@@ -132,6 +154,21 @@ export class MattermostClient {
 
   post(postId: string, signal: AbortSignal) {
     return this.request(`/posts/${segment(postId)}`, postSchema, signal)
+  }
+
+  async historyPage(channelId: string, before: string | undefined, signal: AbortSignal) {
+    const params = new URLSearchParams({ per_page: "30" })
+    if (before) params.set("before", id.parse(before))
+    const result = await this.request(`/channels/${segment(channelId)}/posts?${params}`,
+      page.extend({ order: z.array(id) }), signal)
+    // The posts map may also include parent posts not in this page.
+    const posts = result.order.slice(0, 30).map(key => result.posts[key])
+      .filter((post, index) => post && post.id === result.order[index] && post.channel_id === channelId)
+    const last = posts.at(-1)?.id
+    return {
+      posts: posts.filter(post => !post.delete_at && !post.type?.startsWith("system_")),
+      nextCursor: result.order.length >= 30 && last !== before ? last : undefined,
+    }
   }
 
   async posts(channelId: string, since: number, signal: AbortSignal) {

@@ -409,7 +409,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     feedback: postHogFeedback,
   }
   const mattermost = config.databaseUrl
-    ? new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool)
+    ? new MattermostChat(config.mattermost, store, config, orchestrator, chatDeps, mainPool, connectorFlow)
     : undefined
   if (mattermost) chats.register(mattermost)
   registerMattermostRoutes(app, config, mattermost)
