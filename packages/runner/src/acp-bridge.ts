@@ -17,7 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
-  skillManagementErrorClass, skillManagementErrorClasses,
+  isMcpArgumentParseFailure, safeMcpErrorDetail, skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
@@ -371,9 +371,9 @@ function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
 
 const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 
-// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
-// only the identifier-like code and HTTP status; the free-text message can carry user data.
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+const MCP_ERROR_DETAIL_UNAVAILABLE = "Connector did not provide a safe error detail"
 
 function structuredMcpError(body: unknown) {
   const error = field(body, "error")
@@ -381,11 +381,18 @@ function structuredMcpError(body: unknown) {
   if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
   const status = integerField(error, "status")
   const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  const detail = mcpErrorDetail(field(error, "detail")) ?? mcpErrorDetail(field(error, "message")) ??
+    (code === "tool_failed" ? MCP_ERROR_DETAIL_UNAVAILABLE : undefined)
   return {
     reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
     type: "mcp." + code,
     ...(httpStatus !== undefined && { httpStatus }),
+    ...(detail && { detail }),
   }
+}
+
+function mcpErrorDetail(value: unknown) {
+  return typeof value === "string" ? safeMcpErrorDetail(redactRunnerText(value)) : undefined
 }
 
 function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
@@ -542,6 +549,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       if (failure) return failure
     }
   }
+  // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
+  const errorSignals = signals.filter((signal): signal is string => !!signal)
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const nonemptySignals = signals.filter((signal): signal is string => !!signal)
   const boundedSignals = nonemptySignals.map(signal =>
@@ -604,10 +613,19 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpClientRejectionFailure(Number(httpStatus), nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1)) : { reason: `HTTP ${httpStatus}` }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
+    // The connector could not decode one named argument, such as a filter
+    // string, and says the fault is the client's. Only a first line counts.
+    // Without that statement the parse failure may be the connector's own
+    // (an upstream reply it could not read), which keeps its class.
+    if (mcpCall && isMcpArgumentParseFailure(head)) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
     if (mcpCall && /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(text)) return failure("response too large", "response_too_large")
     if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
+    // GitHub refuses a token the organization's single sign-on has not been
+    // granted to. It words the status as "403 Resource protected by ...", which
+    // no status pattern above reads, so the denial is named here.
+    if (mcpCall && /\bprotected by organization SAML enforcement\b/i.test(text)) return mcpHttpFailure(403)
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) {
       return tool.shell ? { reason: "request timed out", type: "TimeoutError" } : failure("request timed out", "upstream_timeout")
@@ -636,7 +654,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
     return failure("network error", "upstream_connection_error")
   }
-  return failure("tool call failed", "tool_failed")
+  if (!mcpCall) return failure("tool call failed", "tool_failed")
+  const detail = errorSignals.map(mcpErrorDetail).find(value => value !== undefined) ?? MCP_ERROR_DETAIL_UNAVAILABLE
+  return { ...failure("tool call failed", "tool_failed"), detail }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -912,10 +932,16 @@ function spawnEnvironment(
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
   }
+  if (harness.id === "claude-code" && moyaiGateway && spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
+    spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
+  }
   return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
 }
 
-const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+// Claude Code holds the first model request this long while MCP servers connect. It covers
+// Moyai's own servers; a slower gateway keeps connecting while the model works, and
+// Claude Code tells the model to search for those tools.
+const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
 // Disposing the prepared process mid-handshake makes the turn start a cold process and
@@ -1109,9 +1135,6 @@ function relaySpawnEnvironment(
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
-  if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
-    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
-  }
   if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
     const config = JSON.parse(env.CODEX_CONFIG || "{}")
     // Keep the app-server catalog fixed when the authenticated model list arrives.

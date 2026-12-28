@@ -9,6 +9,7 @@ import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -143,6 +144,8 @@ interface TurnInput {
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
   followup?: boolean
+  /** A timer started this turn, so the chat can say so. */
+  scheduled?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
@@ -267,6 +270,7 @@ function isUnusableSandbox(error: unknown): boolean {
 
 /** Checkpoint storage rejected the workspace archive as larger than it accepts. */
 class CheckpointTooLarge extends Error {}
+class CheckpointArchiveDeadlineExceeded extends Error {}
 
 /** A checkpoint that did not start for an expected reason, named for the span. */
 class CheckpointSkipped extends Error {
@@ -297,13 +301,14 @@ function nextIdleCheckpointRetry(session: Session, error: unknown): Session["idl
   const previous = idleCheckpointBackoff(session)
   if (previous && Date.now() < Date.parse(previous.retryAt)) return undefined
   const failures = (previous?.failures ?? 0) + 1
-  const tooLarge = error instanceof CheckpointTooLarge
-  const delayMs = tooLarge
+  const reason = error instanceof CheckpointTooLarge ? "workspace_too_large"
+    : error instanceof CheckpointArchiveDeadlineExceeded ? CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED : undefined
+  const delayMs = reason
     ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
     : Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), IDLE_CHECKPOINT_RETRY_MAX_MS)
   return {
     sandboxId: session.sandboxId, lastActiveAt: session.lastActiveAt, failures,
-    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(tooLarge && { reason: "workspace_too_large" as const }),
+    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(reason && { reason }),
   }
 }
 
@@ -412,6 +417,13 @@ export function formatInlineHandoffTranscript(
   const budget = Math.max(0, charLimit - omission.length)
   const body = full.length <= budget ? full : handoffTail(entries, budget).text
   return `${omission}${body}`.trim()
+}
+
+const checkoutMismatchGuidance: Record<RunnerGitCheckoutMismatch, string> = {
+  checkout_path: "The requested path is not a directory in the workspace. Pass the workspace-relative directory that contains .git and try again.",
+  checkout_origin: "The checkout at the requested path belongs to a different repository than the one requested. Pass that checkout's own repository, or the path of the right checkout.",
+  checkout_branch: "The checkout is on a different branch than the one requested. Run `git branch --show-current` in it and pass that branch, or switch to the branch you want to publish.",
+  checkout_head: "The requested commit is not the checkout's HEAD. Run `git rev-parse HEAD` in it and pass that commit.",
 }
 
 export class SessionBusy extends Error {
@@ -1371,6 +1383,7 @@ export class SessionOrchestrator {
       const event = await store.appendEvent(session.id, run.id, "user_message", {
         ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
         ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
+        ...(params.scheduled && { scheduled: true }),
         ...((params.background || params.followup) && { background: true }),
         ...(params.userAuthored && { userAuthored: true }),
         // Restart recovery rebuilds the actor from this event, so an interactive
@@ -1814,6 +1827,10 @@ export class SessionOrchestrator {
       if (reason.success) {
         const mismatch = reason.data === "checkout_changed" ? RunnerGitCheckoutMismatch.safeParse(body?.checkoutMismatch) : undefined
         onPushConflict(reason.data, mismatch?.success ? mismatch.data : undefined)
+        // Say which part of the request did not match, so the caller can correct it instead of repeating the call.
+        if (path === "/git/push" && mismatch?.success) {
+          throw new GitHubToolGuidanceError(checkoutMismatchGuidance[mismatch.data], 409, reason.data)
+        }
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
@@ -3941,8 +3958,17 @@ export class SessionOrchestrator {
           throw err
         })
         if (!res.ok) {
-          const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
+          const body = await res.text().catch(() => "")
+          const detail = `Checkpoint failed (${res.status}): ${redactTokens(body, uploadUrl)}`
           const message = fork ? `Could not switch harnesses: ${detail}` : detail
+          let code: unknown
+          if (res.status === 500) {
+            try { code = JSON.parse(body)?.code } catch { /* The response may not be JSON. */ }
+          }
+          if (code === CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED) {
+            span.setAttribute("moyai.checkpoint.archive_deadline_exceeded", true)
+            throw new CheckpointArchiveDeadlineExceeded(message)
+          }
           // The runner reports a rejected upload as its own 500 and quotes the storage status.
           if (res.status === 413 || detail.includes("Checkpoint upload failed (413)")) {
             span.setAttribute("moyai.checkpoint.too_large", true)
@@ -4051,7 +4077,7 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
     const queued = await this.enqueueTurn(tx, session, {
-      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive,
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive, scheduled: !wake.watch && !wake.goalId,
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
@@ -4064,7 +4090,7 @@ export class SessionOrchestrator {
   }
 
   /** The owner's own session: not a task, automation run or child, and not another person's bot chat. */
-  private async keepsOwnerAccess(store: Store, session: Session) {
+  async keepsOwnerAccess(store: Store, session: Session) {
     return !session.taskKey && !session.automationId && !session.parentSessionId
       && (session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
   }
