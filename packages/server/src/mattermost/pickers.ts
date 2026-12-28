@@ -49,14 +49,17 @@ export class MattermostPickers {
       text: `!${picker.action} ${value}`, files: [], mentioned: !ref.direct, intent: ref.direct ? "dm" : "mention" }, picker)
   }
 
-  open(postId: string, ref: ConversationRef, picker: ChatPicker, bot: Bot, signal: AbortSignal) {
+  invalidate(ref: ConversationRef, picker: ChatPicker) {
     const now = Date.now()
     for (const [id, old] of this.menus) {
       if (old.expires <= now || (old.picker.scope.senderId === picker.scope.senderId && old.picker.action === picker.action
         && old.ref.conversation === ref.conversation && old.ref.thread === ref.thread)) this.menus.delete(id)
     }
+  }
+
+  open(postId: string, ref: ConversationRef, picker: ChatPicker, bot: Bot, signal: AbortSignal) {
     if (this.menus.size >= 512) this.menus.delete(this.menus.keys().next().value!)
-    const menu = { ref, picker, expires: now + 5 * 60_000 }
+    const menu = { ref, picker, expires: Date.now() + 5 * 60_000 }
     this.menus.set(postId, menu)
     // Pre-seed the reactions so a choice is one click. Text commands still work if disabled by policy.
     void this.seed(postId, menu, bot.id, signal).catch(() => {})

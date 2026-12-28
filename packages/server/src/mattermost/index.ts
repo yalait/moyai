@@ -64,6 +64,7 @@ export class MattermostChat extends AgentChatSurface {
     const routing = new MattermostRouting(store, config, sessions, this.messages, deps, client, signal)
     const pickers = new MattermostPickers(client, (message, { scope, action }) => this.handleMessage(message, {
       linkId: scope.linkId,
+      onSession: (session, owner) => routing.steering.bound(message, session, owner),
       isCurrentInstallation: async () => !signal.aborted && message.ref.installation === await this.currentInstallation(),
       route: async sender => {
         if (action === "bot" && scope.sessionId) return routing.route(message, sender, scope)
@@ -407,8 +408,7 @@ export class MattermostChat extends AgentChatSurface {
     const bot = receiver.bot
     if (isSessionPicker(reply.card) && bot?.installation === ref.installation) {
       try {
-        if (ref.direct && await client.directChannel(bot.id, reply.card.scope.senderId, signal) === ref.conversation
-          && await active.actions.menu(ref, sent.id, reply.card)) return { ref, messageId: sent.id }
+        if (await active.actions.menu(ref, sent.id, reply.card, bot)) return { ref, messageId: sent.id }
       } catch (error) {
         if (!signal.aborted) console.warn("Mattermost menu buttons unavailable; using reactions",
           error instanceof MattermostApiError ? error.status : "unknown error")

@@ -3,19 +3,29 @@ import type { Store } from "../db/store.js"
 import type { ConversationRoute, SecretBox, SenderProfile, WorkspaceMessages } from "../workspace/messages.js"
 import type { MattermostClient } from "./client.js"
 
+// Older entries stored just the link ID. Keep the post time even after revocation
+// so out-of-order delivery cannot restore access or admit pre-grant messages.
+type Grant = { at: number; linkId?: string }
+
 type ThreadAccess = {
   owner: string; link: string; session: string; asleep?: boolean
-  policyId?: string; members: Record<string, string>
+  policyId?: string; members: Record<string, Grant | string>
 }
 
 const key = (ref: ConversationRef) => `mattermost:thread-access:${ref.installation}:${ref.conversation}:${ref.thread}`
 
-function permitted(thread: ThreadAccess, owner: SenderProfile, sender: SenderProfile) {
+function grant(thread: ThreadAccess, sender: string): Grant | undefined {
+  const entry = thread.members[sender]
+  return typeof entry === "string" ? { at: 0, linkId: entry } : entry
+}
+
+function permitted(thread: ThreadAccess, owner: SenderProfile, sender: SenderProfile, at: number) {
   if (thread.asleep || thread.owner !== owner.senderId || thread.link !== owner.linkId
     || owner.account.teamId !== sender.account.teamId) return false
   // Older grants predate policy IDs. Changing policy invalidates them even after switching back.
-  return owner.allowOrganization || ((thread.policyId ?? thread.link) === owner.policyId
-    && thread.members[sender.senderId] === sender.linkId)
+  if (owner.allowOrganization) return true
+  const entry = grant(thread, sender.senderId)
+  return (thread.policyId ?? thread.link) === owner.policyId && entry?.linkId === sender.linkId && entry.at < at
 }
 
 export class MattermostSteering {
@@ -69,26 +79,28 @@ export class MattermostSteering {
     }
     if (command || message.files.length || access.asleep) return
     const owner = await this.messages.profile(installation, access.owner)
-    if (!owner || !permitted(access, owner, sender)) return
+    if (!owner || !permitted(access, owner, sender, message.receivedAt)) return
     const allowed = async () => {
       const [ownerMember, senderMember, local] = await Promise.all([
         this.client.isMember(channel, owner.senderId, this.signal),
         this.client.isMember(channel, sender.senderId, this.signal),
-        !owner.allowOrganization || this.client.isLocalTeammate(channel, sender.senderId, this.signal),
+        this.client.isLocalTeammate(channel, sender.senderId, this.signal),
       ])
       if (!ownerMember || !senderMember || !local || this.signal.aborted) return false
       const [current, profile, participant] = await Promise.all([
         this.read(id), this.messages.profile(installation, owner.senderId), this.messages.profile(installation, sender.senderId),
       ])
       return !!current && current.session === access.session && !!profile && profile.linkId === owner.linkId
-        && profile.policyId === owner.policyId && participant?.linkId === sender.linkId && permitted(current, profile, participant)
+        && profile.policyId === owner.policyId && participant?.linkId === sender.linkId
+        && permitted(current, profile, participant, message.receivedAt)
+        && (profile.allowOrganization || grant(current, sender.senderId)?.at === grant(access, sender.senderId)?.at)
         && await this.messages.ownsConversation(installation, owner.senderId, `${channel}:${thread}`,
           { id: access.session, userId: owner.account.userId, teamId: owner.account.teamId })
     }
     return { owner, allowed, disableTools: true, source: { ownerId: owner.senderId } }
   }
 
-  change(ref: ConversationRef, sender: SenderProfile, op: "allow" | "revoke" | "sleep", args: string): ConversationRoute {
+  change({ ref, receivedAt }: AgentChatMessage, sender: SenderProfile, op: "allow" | "revoke" | "sleep", args: string): ConversationRoute {
     const { installation, conversation: channel } = ref
     const id = key(ref)
     return { owner: sender, configure: async session => {
@@ -101,7 +113,8 @@ export class MattermostSteering {
       if (op !== "sleep" && (!user || user === sender.senderId)) return `Use \`!${op} @teammate\`.`
       const target = op === "allow" && user ? await this.messages.profile(installation, user) : undefined
       if (op === "allow" && (!target || target.account.teamId !== sender.account.teamId ||
-        !await this.client.isMember(channel, target.senderId, this.signal))) return "Choose a linked teammate in this channel."
+        !await this.client.isMember(channel, target.senderId, this.signal) ||
+        !await this.client.isLocalTeammate(channel, target.senderId, this.signal))) return "Choose a linked teammate in this channel."
       let changed = false
       await this.store.updateGatewayGrant(id, async (raw, tx) => {
         const state = this.box.open<ThreadAccess>(id, raw)
@@ -110,8 +123,12 @@ export class MattermostSteering {
         if ((state.policyId ?? state.link) !== sender.policyId) state.members = {}
         state.policyId = sender.policyId
         if (op === "sleep") state.asleep = true
-        else if (target) state.members[target.senderId] = target.linkId
-        else if (user) delete state.members[user]
+        else if (user) {
+          const previous = grant(state, user)
+          if (previous && (previous.at > receivedAt || (previous.at === receivedAt && op === "allow"))) return raw
+          if (target && !await this.messages.profileUnchanged(tx, installation, target)) return raw
+          state.members[user] = { at: receivedAt, linkId: target?.linkId }
+        }
         changed = true
         return this.box.seal(id, state)
       })

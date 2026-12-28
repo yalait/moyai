@@ -46,7 +46,9 @@ export class MattermostActions {
     ], this.signal)
   }
 
-  async menu(ref: ConversationRef, post: string, picker: ChatPicker) {
+  async menu(ref: ConversationRef, post: string, picker: ChatPicker, bot: Bot) {
+    // Supersede the old choice regardless of which UI the new post can use.
+    this.pickers.invalidate(ref, picker)
     const { scope, action } = picker
     if (!ref.direct || !picker.options.length || !this.publicUrl.startsWith("https://")) return false
     const key = purpose(ref.installation, ref.conversation, post, scope.senderId)
@@ -54,6 +56,7 @@ export class MattermostActions {
     const expires = Date.now() + 5 * 60_000
     const values = picker.control === "select" ? picker.options.map(option => option.id) : undefined
     await this.store.updateGatewayGrant(latest, async () => this.box.seal(latest, { post, values }))
+    if (await this.client.directChannel(bot.id, scope.senderId, this.signal) !== ref.conversation) return false
     if (values) {
       const options = picker.options.map(({ label }, index) => ({ text: label.replace(/`/g, ""), value: String(index) }))
       const integration = this.integration(key, { kind: "select", ref, linkId: scope.linkId, action, scope, expires })

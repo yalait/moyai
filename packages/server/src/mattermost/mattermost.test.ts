@@ -561,6 +561,21 @@ test("number reactions pick only the owner's verified, current menu once and nev
   assert.equal(h.starts.length, 0)
 })
 
+test("a new native menu supersedes an earlier reaction fallback", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  h.interaction.enabled = false
+  await dm("!model")
+  await until(() => h.reactions.some(r => r.post_id === "out2"), "fallback")
+  h.interaction.enabled = true
+  await dm("!model")
+  await until(() => h.buttons.has("out3"), "native menu")
+  h.react("out2", "one")
+  assert.match(await dm("!help"), /!harness/)
+  assert.ok(!h.requests.includes("/posts/out2/reactions"))
+})
+
 test("a first mention in an existing channel thread adds only earlier, visible, same-thread quotes", async t => {
   const h = await harness(t)
   await h.link()
@@ -888,7 +903,7 @@ test("switching an existing session rebinds the DM; typing goes over the origina
   await until(() => h.socketActions.some(event => event.action === "user_typing"), "typing")
 })
 
-async function sharedThread(t: TestContext, otherTeam?: string) {
+async function sharedThread(t: TestContext, otherTeam?: string, opening = "@moyai work") {
   const h = await harness(t)
   await h.link()
   const installation = (await h.chat.currentInstallation())!
@@ -904,7 +919,7 @@ async function sharedThread(t: TestContext, otherTeam?: string) {
     await until(() => h.sent.length > before, id)
     return h.sent.at(-1)!.message
   }
-  await ask("root", "@moyai work")
+  await ask("root", opening)
   const policy = async (allowOrganization: boolean) => {
     const response = await h.app.inject({ method: "PATCH", url: "/api/integrations/mattermost/preferences", payload: { allowOrganization } })
     assert.equal(response.statusCode, 200, response.body)
@@ -931,6 +946,46 @@ test("sleep, explicit steering and revocation stay inside one authorized thread"
   await ask("final", "continue")
   assert.equal(h.starts.length, 4)
   assert.match(h.starts[3].prompt, /continue/)
+})
+
+test("choosing a harness by reaction binds the channel thread to its owner", async t => {
+  const h = await sharedThread(t, undefined, "@moyai !harness")
+  await until(() => h.reactions.some(r => r.post_id === "out3" && r.user_id === "bot"), "harness choices")
+  h.react("out3", "one")
+  await until(() => h.sent.length === 4, "harness selected")
+  await h.policy(true)
+  assert.match(await h.ask("task", "@moyai work", "u2"), /answer 1/)
+  const owner = await h.chat.messages.profile((await h.chat.currentInstallation())!, "u1")
+  assert.equal((await h.store.getSession(h.starts[0].sessionId))?.userId, owner!.account.userId)
+  assert.equal(h.starts[0].initiator?.userId, "other")
+  assert.equal(h.starts[0].interactive, false)
+})
+
+test("explicit steering requires a local teammate both at grant and at admission", async t => {
+  const h = await sharedThread(t)
+  h.teammate.roles = "system_guest"
+  assert.match(await h.ask("guest", "!allow @colleague"), /Choose a linked teammate/)
+  h.teammate.roles = "system_user"
+  assert.match(await h.ask("allow", "!allow @colleague"), /can now steer/)
+  h.teammate.remote_id = "remote"
+  h.send(post("remote", "not allowed", { user_id: "u2", root_id: "root" }))
+  assert.match(await h.ask("owner", "continue"), /answer 2/)
+  assert.equal(h.starts[1].initiator?.userId, h.starts[0].initiator?.userId)
+  assert.match(await h.ask("revoke", "!revoke @colleague"), /revoked/)
+})
+
+test("late posts cannot use a newer grant or undo a later revocation", async t => {
+  const h = await sharedThread(t)
+  const earlier = Date.now()
+  assert.match(await h.ask("allow", "!allow @colleague"), /can now steer/)
+  h.send(post("late", "old message", { user_id: "u2", root_id: "root", create_at: earlier }))
+  assert.match(await h.ask("revoke", "!revoke @colleague"), /revoked/)
+  h.send(post("lateallow", "!allow @colleague", { root_id: "root", create_at: earlier }))
+  await until(() => h.sent.length === 6, "stale grant refused")
+  assert.doesNotMatch(h.sent.at(-1)!.message, /can now steer/)
+  h.send(post("after", "not allowed", { user_id: "u2", root_id: "root" }))
+  assert.match(await h.ask("owner", "continue"), /answer 2/)
+  assert.equal(h.starts[1].initiator?.userId, h.starts[0].initiator?.userId)
 })
 
 test("organization steering is opt-in, prompt-only and never revives grants after returning to Only me", async t => {
