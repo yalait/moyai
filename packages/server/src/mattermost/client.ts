@@ -225,6 +225,12 @@ export class MattermostClient {
     await this.request(`/posts/${segment(postId)}/patch`, z.object({ id }), signal, { message }, "PUT")
   }
 
+  async setActions(postId: string, actions: { id: string; name: string; style?: string;
+    integration: { url: string; context: { token: string } } }[], signal: AbortSignal, message?: string) {
+    await this.request(`/posts/${segment(postId)}/patch`, z.object({ id }), signal,
+      { message, props: { attachments: actions.length ? [{ actions }] : [] } }, "PUT")
+  }
+
   async removePost(postId: string, signal: AbortSignal) {
     await this.request(`/posts/${segment(postId)}`, z.unknown(), signal, undefined, "DELETE")
   }

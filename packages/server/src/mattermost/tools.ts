@@ -6,6 +6,7 @@ import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { WorkspaceMessages } from "../workspace/messages.js"
 import { MattermostApiError, type MattermostClient } from "./client.js"
 import { id, type Post } from "./messages.js"
+import type { MattermostThreadStart } from "./thread-starts.js"
 
 class ToolFailure extends Error {
   constructor(readonly kind: keyof typeof toolFailureText) { super(kind) }
@@ -53,14 +54,14 @@ const cursor = id.max(128).optional().describe("nextCursor from the previous pag
 const message = z.string().trim().min(1).max(4000)
 const summarize = (item: Post) => ({ id: item.id, rootId: item.root_id || item.id, author: item.user_id, text: item.message.slice(0, 1200), at: item.create_at })
 
-type ThreadStart = (installation: string, senderId: string, linkId: string, channel: string, root: string, text: string) => Promise<boolean>
+type ThreadStart = (receipt: Omit<MattermostThreadStart, "createdAt" | "botId">) => Promise<boolean>
 
 /** The model can select a shared channel for reading in a DM, never a write destination. */
 export class MattermostTools {
   constructor(private readonly store: Store, private readonly messages: WorkspaceMessages,
     private readonly client: MattermostClient, private readonly installation: () => Promise<string | undefined>,
     private readonly signal: AbortSignal, private readonly startThread?: ThreadStart,
-    private readonly connectors?: Pick<ConnectorOAuth, "serversFor" | "connectUrl">) {}
+    private readonly connectors?: Pick<ConnectorOAuth, "prepareCard" | "notePending" | "connectUrl">) {}
 
   forTurn(session: Session, runId: string, source: Record<string, string>) {
     const { channel, threadTs, senderId, linkId, mattermostTarget, mattermostRoot } = source
@@ -143,15 +144,17 @@ export class MattermostTools {
       await requireOwner()
       const sent = await client.send(mattermostTarget, mattermostRoot, text, signal).catch(error => { throw failureFor(error, true) })
       if (!starting) return sent
-      const admitted = await this.startThread!(installation, senderId, linkId, mattermostTarget, sent.id, text).catch(() => false)
+      const admitted = await this.startThread!({ installation, senderId, linkId, sessionId: session.id, key: runId,
+        origin: { channelId: channel, rootId: inThread ? threadTs : undefined }, channelId: mattermostTarget, messageId: sent.id, text,
+      }).catch(() => false)
       return { id: sent.id, sessionStarted: admitted, note: admitted ? "Session started in the new thread." : "Posted. Session start not confirmed; do not repost." }
     }
     const requestAuth = async (name: string) => {
       if (!browse || !connectors) throw new ToolFailure("context_unavailable")
-      await requireOwner()
-      const servers = await connectors.serversFor(session.userId)
-      const server = servers.find(item => item.id === name) ?? servers.find(item => item.name.toLowerCase() === name.toLowerCase())
-      if (!server?.authStatus || !mcpAuthTypeNeedsUserOAuth(server.authType)) throw new ToolFailure("connector_unavailable")
+      const installation = await requireOwner()
+      const prepared = await connectors.prepareCard(session.userId, name)
+      if (!prepared?.server.authStatus || !mcpAuthTypeNeedsUserOAuth(prepared.server.authType)) throw new ToolFailure("connector_unavailable")
+      const { server, completion } = prepared
       if (server.authStatus === "connected") return { status: "connected" }
       // Only the signed-in browser can complete the flow. Never return a URL to the model.
       const url = new URL(connectors.connectUrl(server.id))
@@ -161,9 +164,13 @@ export class MattermostTools {
       if (!await this.store.recordWebhookDelivery(`mattermost:connector:${runId}`, "mattermost")) throw new ToolFailure("duplicate")
       await requireOwner()
       const label = server.name.replace(/[^\p{L}\p{N} ._-]/gu, " ").slice(0, 100)
-      const text = `[Connect ${label} in Moyai](<${url.href}>). After connecting, reply here to continue.`
-      await client.send(channel, source.replyRoot, text, signal).catch(error => { throw failureFor(error, true) })
-      return { status: "requested", note: "Private sign-in link sent. Wait for the user's next message." }
+      const text = `[Connect ${label} in Moyai](<${url.href}>). Authorize within 30 minutes to resume this task automatically.`
+      const sent = await client.send(channel, source.replyRoot, text, signal).catch(error => { throw failureFor(error, true) })
+      await connectors.notePending(session.userId, server.id, {
+        surface: "mattermost", installation, channel, ts: sent.id, threadTs: source.replyRoot,
+        sessionId: session.id, originRunId: runId, teamId: session.teamId, linkId, senderId, expiresAt: Date.now() + 30 * 60_000,
+      }, completion, server.name)
+      return { status: "requested", note: "Private sign-in link sent. The session resumes after authorization; do not poll." }
     }
     const result = async (op: () => Promise<unknown>) => {
       try { return { content: [{ type: "text" as const, text: JSON.stringify(await op()) }] } }

@@ -8,10 +8,12 @@ import { SecretBox, type ConversationRoute, type SenderProfile, type WorkspaceMe
 import { MattermostCommands, parseMattermostCommand } from "./commands.js"
 import { sessionFiles } from "./files.js"
 import type { MattermostClient } from "./client.js"
+import { pickerReply } from "./pickers.js"
 
 type ThreadAccess = { owner: string; link: string; session: string; asleep?: boolean; members: Record<string, string> }
 const help = [
-  "React with a number to choose a setting. Search your models with `!model ?part-of-name` in a DM.",
+  "Choose a setting with private buttons or numbered reactions. Search your models with `!model ?part-of-name` in a DM.",
+  "For tool approvals, review the request in Moyai or use Approve once / Deny in the bot’s DM.",
   "`!post-to <channel-id>[/<thread-id>] <task>` permits one post or thread reply. `!start-thread <channel-id> <task>` opens a new session there.",
   "In a DM with tools enabled, ask to list shared channels, find a member by username, or read and search a shared channel.",
   "DM: `!files` lists uploads, published documents, images and videos. `!file <number>` sends one.",
@@ -150,7 +152,10 @@ export class MattermostRouting {
         if (!id) {
           const bots = (await this.store.listBots()).filter(bot =>
             bot.ownerId === owner.account.userId && bot.enabled && !bot.incognito)
-          return bots.slice(0, 30).map(bot => `\`!bot ${bot.id}\` — ${bot.name}`).join("\n") || "No available personal bots."
+          if (!bots.length) return "No available personal bots."
+          if (session) return "Send `!new` before starting a bot session.\n" + bots.slice(0, 30).map(bot => `\`!bot ${bot.id}\` — ${bot.name}`).join("\n")
+          return pickerReply({ senderId: owner.senderId, linkId: owner.linkId }, "bot", "Choose a personal bot:",
+            bots.map(bot => bot.id), id => `\`!bot ${id}\` — ${bots.find(bot => bot.id === id)!.name}`)
         }
         if (session) return "Send `!new` before starting a bot session."
       },

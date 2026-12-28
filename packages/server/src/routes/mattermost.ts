@@ -3,6 +3,7 @@ import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
+import { actionPath } from "../mattermost/actions.js"
 import type { MattermostChat } from "../mattermost/index.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
@@ -14,6 +15,9 @@ const credentials = z.object({
 }).strict()
 
 export function registerMattermostRoutes(app: FastifyInstance, config: AppConfig, chat?: MattermostChat) {
+  // The sealed, post-bound DM capability authenticates a click, not a browser cookie.
+  if (chat) app.post(actionPath, { bodyLimit: 16_384, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } },
+    async request => chat.handleAction(request.body).catch(() => ({ ephemeral_text: "Check the current session in Moyai." })))
   app.register(async routes => {
     // Parser and database errors may contain credentials.
     routes.setErrorHandler((error, _request, reply) => {

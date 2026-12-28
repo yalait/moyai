@@ -187,7 +187,7 @@ export interface WorkspaceContext {
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
-  & Partial<Pick<SessionOrchestrator, "steerTurn">>
+  & Partial<Pick<SessionOrchestrator, "steerTurn" | "decideApproval">>
 interface LinkedAccount {
   userId: string
   teamId: string | null

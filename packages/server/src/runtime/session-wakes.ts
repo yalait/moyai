@@ -29,6 +29,7 @@ export type SessionWake = {
   originRunId: string
   connectorId?: string
   slack: false | { linkId: string; senderId: string; channel?: string; threadTs?: string }
+  mattermost?: { installation: string; channel: string; replyRoot?: string; senderId: string; linkId: string }
   prompt: string
   dueAt: string | null
   cron?: string

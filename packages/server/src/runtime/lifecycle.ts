@@ -77,6 +77,7 @@ import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
+import { mattermostContinuation } from "../mattermost/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
@@ -2315,9 +2316,10 @@ export class SessionOrchestrator {
     // the same connector access as the session that spawned them.
     const inheritedMcp = !taskMcp && !allowTools && delegateMcp
       && !session.taskKey && !!session.parentSessionId && !session.botId
-    const slackSource = source as { kind?: string; connectorId?: string } | undefined
-    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
-      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
+    const chatSource = source as { kind?: string; connectorId?: string } | undefined
+    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && !session.unpersonalized
+      && (chatSource?.kind === "slack" || chatSource?.kind === "mattermost")
+      && run.operationKey.startsWith(wakePrefix) ? chatSource.connectorId : undefined
     // Whose memory and preferences shape this turn. Agent-started turns have no human sender.
     const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
@@ -4005,11 +4007,17 @@ export class SessionOrchestrator {
     // those wakes stay restricted. Timers chained from an authorized wake keep it.
     const personal = await this.keepsOwnerAccess(tx, session)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
-    const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
+    const continuation = wake.mattermost ? await mattermostContinuation(tx, this.box, session, wake)
+      : wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
+    if (wake.mattermost && !continuation) {
+      await tx.removeWake(session.id, wake.id)
+      return
+    }
     if (wake.slack && !continuation) return
     if (wake.connectorId) {
-      if (!personal || session.botId || !wake.slack || !continuation?.ownerTools ||
-        continuation.message.source.linkId !== wake.slack.linkId || continuation.message.source.senderId !== wake.slack.senderId) {
+      const binding = wake.mattermost ?? wake.slack
+      if (!personal || session.botId || !binding || !continuation?.ownerTools ||
+        continuation.message.source.linkId !== binding.linkId || continuation.message.source.senderId !== binding.senderId) {
         // Revoked or mismatched consent must not be retried if the user links again.
         await tx.removeWake(session.id, wake.id)
         return

@@ -8,12 +8,13 @@ const added = z.object({ event: z.literal("reaction_added"), data: z.object({ re
   broadcast: z.object({ channel_id: z.string().optional() }).optional() })
 const reaction = z.object({ post_id: id, user_id: id, emoji_name: z.string() })
 type PickerCard = Extract<AgentChatCard, { kind: "picker" }>
-export type Setting = "model" | "harness" | "profile" | "effort"
-type ChatPicker = PickerCard & { scope: NonNullable<PickerCard["scope"]>; action: Setting }
+export type Setting = "model" | "harness" | "profile" | "effort" | "bot"
+export type ChatPicker = PickerCard & { scope: NonNullable<PickerCard["scope"]>; action: Setting }
+type Selection = Pick<ChatPicker, "scope" | "action">
 
 export function isSessionPicker(card?: AgentChatCard): card is ChatPicker {
   return card?.kind === "picker" && !!card.scope &&
-    (card.action === "model" || card.action === "harness" || card.action === "profile" || card.action === "effort")
+    (card.action === "model" || card.action === "harness" || card.action === "profile" || card.action === "effort" || card.action === "bot")
 }
 
 export function pickerReply(scope: ChatPicker["scope"], action: Setting, title: string,
@@ -33,7 +34,13 @@ export class MattermostPickers {
   private readonly menus = new Map<string, Menu>()
 
   constructor(private readonly client: MattermostClient,
-    private readonly choose: (message: AgentChatMessage, picker: ChatPicker) => Promise<void>) {}
+    private readonly choose: (message: AgentChatMessage, picker: Selection) => Promise<void>) {}
+
+  async select(postId: string, ref: ConversationRef, picker: Selection, value: string) {
+    if (!value || /[\r\n]/.test(value)) return
+    await this.choose({ id: `picker-${postId}`, sender: { id: picker.scope.senderId }, ref, receivedAt: Date.now(),
+      text: `!${picker.action} ${value}`, files: [], mentioned: !ref.direct, intent: ref.direct ? "dm" : "mention" }, picker)
+  }
 
   open(postId: string, ref: ConversationRef, picker: ChatPicker, bot: Bot, signal: AbortSignal) {
     const now = Date.now()
@@ -76,8 +83,7 @@ export class MattermostPickers {
       if (!await this.client.hasReaction(item.post_id, item.user_id, item.emoji_name, signal)) return
       if (signal.aborted || this.menus.get(item.post_id) !== menu || menu.expires <= Date.now()) return
       this.menus.delete(item.post_id)
-      await this.choose({ id: `picker-${item.post_id}`, sender: { id: picker.scope.senderId }, ref, receivedAt: Date.now(),
-        text: `!${picker.action} ${value}`, files: [], mentioned: !ref.direct, intent: ref.direct ? "dm" : "mention" }, picker)
+      await this.select(item.post_id, ref, picker, value)
     } }
   }
 }

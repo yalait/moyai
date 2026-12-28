@@ -13,6 +13,8 @@ export class MattermostReceiver {
   bot?: Bot
   get installation() { return this.bot?.installation }
   state: "connecting" | "running" | "standby" | "unavailable" = "connecting"
+  lastConnectedAt?: string
+  issue: "credentials" | "rate-limited" | "connection" = "connection"
   private backoff = 1000
   private socket?: WebSocket
   private sequence = 0
@@ -35,6 +37,7 @@ export class MattermostReceiver {
         // Followers also serve account linking and web turns for the same bot.
         const bot = await this.client.identify(signal)
         this.bot = bot
+        this.issue = "connection"
         const leader = await this.withLeadership(bot.installation, signal, async active => {
           const inbox = new MattermostInbox(bot, this.client, this.store, active, this.deliver, this.pickers)
           await inbox.initialize()
@@ -47,7 +50,9 @@ export class MattermostReceiver {
         } else this.state = "unavailable"
       } catch (error) {
         this.state = "unavailable"
-        if (error instanceof MattermostApiError && [401, 403].includes(error.status)) this.bot = undefined
+        const status = error instanceof MattermostApiError ? error.status : undefined
+        this.issue = status === 401 || status === 403 ? "credentials" : status === 429 ? "rate-limited" : "connection"
+        if (this.issue === "credentials") this.bot = undefined
         if (!signal.aborted) console.warn("Mattermost receiver unavailable; reconnecting")
       }
       if (signal.aborted) break
@@ -132,6 +137,7 @@ export class MattermostReceiver {
         hello = true
         this.socket = ws
         this.state = "running"
+        this.lastConnectedAt = new Date().toISOString()
         this.backoff = 1000
         void sync()
       } else if (hello && (raw.event === "posted" || raw.event === "reaction_added")) {

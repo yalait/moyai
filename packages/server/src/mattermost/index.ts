@@ -1,14 +1,17 @@
-import { canSyncToChat, type MattermostStatus, type Session } from "@moyai/shared"
+import { approvalReference, canSyncToChat, type MattermostStatus, type Session } from "@moyai/shared"
 import type pg from "pg"
 import { AgentChatSurface, type AgentChatConfig, type AgentChatDeps } from "../agentchat/surface.js"
 import type { AgentChatMessage, AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import type { Store } from "../db/store.js"
-import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
-import { WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
+import type { ConnectorOAuth, PendingConnectorCard } from "../gateway/connector-oauth.js"
+import { WorkspaceAccessRevoked, WorkspaceError, type TurnNotice, type WorkspaceSessions } from "../workspace/messages.js"
+import { watchKey, watchTurn, type TurnWatch } from "./turn-watch.js"
+import { actionPath, MattermostActions } from "./actions.js"
 import { MattermostApiError, MattermostClient, type MattermostSettings } from "./client.js"
 import { mattermostDefinition } from "./definition.js"
 import { sendFile, stageFiles } from "./files.js"
 import { MattermostTools } from "./tools.js"
+import { MattermostThreadStarts } from "./thread-starts.js"
 import { MattermostRouting } from "./routing.js"
 import { MattermostReceiver } from "./receiver.js"
 import { isSessionPicker, MattermostPickers } from "./pickers.js"
@@ -20,7 +23,7 @@ function render(ref: ConversationRef, reply: AgentChatReply) {
   const card = reply.card
   if (card?.kind === "signIn" && !ref.direct) return "Send me `link` in a direct message to connect your Moyai account."
   if (card?.kind === "link" || card?.kind === "signIn") return `${card.text}\n\n[${card.label}](${card.url})`
-  if (isSessionPicker(card)) return `${reply.text}\nReact with a matching number within 5 minutes. Only your first choice applies.`
+  if (isSessionPicker(card)) return `${reply.text}\nChoose an option within 5 minutes. Only your first choice applies.`
   return reply.text
 }
 
@@ -30,7 +33,9 @@ interface Connection {
   client: MattermostClient
   receiver: MattermostReceiver
   pickers: MattermostPickers
+  actions: MattermostActions
   tools: MattermostTools
+  threads: MattermostThreadStarts
   progress: WeakMap<ConversationRef, ReturnType<typeof postProgress>>
   running: Promise<void>
 }
@@ -92,10 +97,8 @@ export class MattermostChat extends AgentChatSurface {
             turnProblem: (owner, session) => routing.catalog.turnProblem(owner, session, !!message.ref.thread),
             progress: activity?.update,
             onDecision: reason => {
-              if (reason === "turn_queued") {
-                opening?.queued()
-                activity?.start()
-              }
+              if (reason === "turn_queued" || reason === "duplicate_message") opening?.queued()
+              if (reason === "turn_queued") activity?.start()
             },
             loadThreadContext: message.mentioned && !message.ref.direct && message.ref.thread !== message.id
               ? () => this.threadContext(message, client, receiver, signal) : undefined,
@@ -111,16 +114,35 @@ export class MattermostChat extends AgentChatSurface {
         "Send a text question, attach a file, or send `!help`.")
     }
     const receiver: MattermostReceiver = new MattermostReceiver(settings, client, store, pool, receive, pickers)
-    const tools = new MattermostTools(store, this.messages, client, () => this.currentInstallation(), signal,
-      (installation, senderId, linkId, channel, root, text) => new Promise<boolean>(resolve => {
+    const threads = new MattermostThreadStarts(store, this.box, client, {
+      revalidate: async ({ installation, senderId, linkId, origin, sessionId, botId }) => {
+        if (signal.aborted || receiver.bot?.id !== botId || receiver.installation !== installation) return false
+        const session = await store.getSession(sessionId)
+        if (!session || session.status === "archived" || session.botId || session.unpersonalized) return false
+        const sender = await this.messages.linkedSender(installation, session, senderId)
+        const conversation = origin.rootId ? `${origin.channelId}:${origin.rootId}` : origin.channelId
+        return sender?.linkId === linkId && (origin.rootId ? sender.allowChannelTools : sender.allowTools)
+          && await this.messages.ownsConversation(installation, senderId, conversation, session)
+          && (!origin.rootId || await client.isMember(origin.channelId, senderId, signal))
+      },
+      start: ({ installation, senderId, linkId, channelId: channel, messageId: root, text }) => new Promise<boolean>(resolve => {
         // Wait for admission, not for the new session to finish its first run.
         void receive({
           id: root, ref: { surface: "mattermost", installation, conversation: channel, thread: root, direct: false },
           sender: { id: senderId }, text, mentioned: true, intent: "mention", files: [], receivedAt: Date.now(),
         }, { linkId, queued: () => resolve(true) }).then(() => resolve(false), () => resolve(false))
-      }), this.connectors)
+      }),
+    }, signal)
+    const tools = new MattermostTools(store, this.messages, client, () => this.currentInstallation(), signal,
+      async receipt => {
+        const bot = receiver.bot
+        if (!bot || bot.installation !== receipt.installation) return false
+        const record = { ...receipt, botId: bot.id, createdAt: Date.now() }
+        return await threads.remember(record) && threads.admit(record)
+      }, this.connectors)
     const running = receiver.run(signal).catch(() => console.warn("Mattermost receiver stopped"))
-    return { settings, controller, client, receiver, tools, pickers, progress, running }
+    const actions = new MattermostActions(store, this.box, this.messages, sessions, client, pickers, this.publicUrl, signal)
+    return { settings, controller, client, receiver, tools, threads, pickers, actions, progress, running }
   }
 
   // Never retarget a running request or tool to a replacement bot. Each revision owns
@@ -150,7 +172,7 @@ export class MattermostChat extends AgentChatSurface {
 
   override start() {
     if (this.poll || this.abort.signal.aborted) return
-    const refresh = () => this.refresh().catch(() => console.warn("Could not refresh Mattermost settings"))
+    const refresh = () => this.refresh().then(() => this.recover()).catch(() => console.warn("Could not refresh Mattermost integration"))
     void refresh()
     this.poll = setInterval(refresh, 10_000).unref()
   }
@@ -173,6 +195,9 @@ export class MattermostChat extends AgentChatSurface {
       fallback: !!this.workspace.provided,
       baseUrl: active?.settings.baseUrl, username: bot?.username,
       state: active?.receiver.state ?? "disconnected",
+      ...(active && { lastConnectedAt: active.receiver.lastConnectedAt,
+        ...(this.publicUrl.startsWith("https://") && { actionsUrl: this.publicUrl + actionPath }),
+        ...(active.receiver.state === "unavailable" && { issue: active.receiver.issue }) }),
     }
   }
 
@@ -230,6 +255,107 @@ export class MattermostChat extends AgentChatSurface {
     if (!bound) throw new WorkspaceError(status, 409)
   }
 
+  override async turnAccess(session: Session, source: unknown) {
+    await super.turnAccess(session, source)
+    const origin = source as Record<string, string>
+    if (!origin.connectorId) return
+    const { installation, senderId, linkId, channel } = origin
+    const active = this.active
+    if (!active || !installation || installation !== active.receiver.installation || origin.delivery !== "dm"
+      || origin.ownerId || session.botId || session.unpersonalized) throw new WorkspaceAccessRevoked()
+    const sender = await this.messages.linkedSender(installation, session, senderId)
+    if (sender?.linkId !== linkId || !sender.allowTools || !await this.messages.ownsConversation(installation, senderId, channel, session)
+      || await active.client.directChannel(active.receiver.bot!.id, senderId, active.controller.signal) !== channel) {
+      throw new WorkspaceAccessRevoked()
+    }
+  }
+
+  async connectorConnected(userId: string, card: PendingConnectorCard) {
+    const session = await this.store.getSession(card.sessionId)
+    if (!session || session.userId !== userId || session.teamId !== card.teamId || card.surface !== "mattermost") return
+    const { installation, senderId, linkId, channel } = card
+    await this.turnAccess(session, { installation, senderId, linkId, channel, delivery: "dm", connectorId: true })
+    const active = this.active
+    if (!active || active.receiver.installation !== installation) return
+    await active.client.edit(card.ts, "Connected in Moyai. The task will resume when the session is free.", active.controller.signal)
+  }
+
+  /** Follow durable connector wakes and approvals left open by a previous receiver. */
+  async recover() {
+    const active = this.active
+    const installation = active?.receiver.installation
+    if (!active || !installation || active.receiver.state !== "running") return
+    await active.threads.recoverPending(installation)
+    const prefix = watchKey(installation)
+    const { signal } = active.controller
+    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+      const runId = key.slice(prefix.length)
+      if (signal.aborted || this.owners.has(runId)) continue
+      const watch = this.box.open<TurnWatch>(key, encrypted)
+      const run = watch && await this.store.getRun(runId)
+      const session = run && await this.store.getSession(run.sessionId)
+      if (!watch || !session || watch.ref.installation !== installation || watch.expires <= Date.now() || session.status === "archived") {
+        await this.store.updateGatewayGrant(key, async () => null)
+        continue
+      }
+      const { senderId, linkId, ref, cursor } = watch
+      const sender = await this.messages.linkedSender(installation, session, senderId)
+      const conversation = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
+      if (sender?.linkId !== linkId || !await this.messages.ownsConversation(installation, senderId, conversation, session)
+        || !await this.isMember(ref, senderId) || this.owners.has(runId) || signal.aborted) continue
+      const owner = { senderId, linkId, watched: ref }
+      this.owners.set(runId, owner)
+      void this.messages.followTurn(session.id, runId, cursor, signal, (_, notice) => this.notifyTurn(ref, runId, notice))
+        .catch(() => console.warn("Could not follow Mattermost turn"))
+        .finally(() => { if (this.owners.get(runId) === owner) this.owners.delete(runId) })
+    }
+  }
+
+  async handleAction(body: unknown) {
+    await this.refresh()
+    const active = this.active
+    const bot = active?.receiver.bot
+    if (!active || !bot) return { ephemeral_text: "Mattermost is not connected." }
+    return active.actions.handle(body, bot)
+  }
+
+  protected override async notifyTurn(ref: ConversationRef, runId: string, notice: TurnNotice | "started") {
+    const owner = this.owners.get(runId)
+    const active = this.active
+    const bot = active?.receiver.bot
+    if (typeof notice === "string" && notice !== "started" && notice !== "message" && notice !== "timeout") {
+      await super.notifyTurn(ref, runId, notice)
+      if (owner?.watched) await this.store.updateGatewayGrant(watchKey(ref.installation, runId), async () => null)
+      return
+    }
+    if (typeof notice !== "object" || !owner || owner.web || !this.sessions.decideApproval
+      || !active || bot?.installation !== ref.installation || !this.publicUrl.startsWith("https://")) {
+      return super.notifyTurn(ref, runId, notice)
+    }
+    const approval = await this.store.getApproval(notice.approvalId)
+    const run = await this.store.getRun(runId)
+    if (!approval || approval.status !== "pending" || approval.runId !== runId || run?.finishedAt
+      || run?.sessionId !== approval.sessionId) return
+    const session = await this.store.getSession(approval.sessionId)
+    if (!session || session.botId || session.status === "archived") return super.notifyTurn(ref, runId, notice)
+    await watchTurn(this.store, this.box, runId, { ref, senderId: owner.senderId, linkId: owner.linkId, cursor: 0 })
+    owner.watched = ref
+    // Never attach an approval credential to a channel-visible post.
+    if (!ref.direct) await super.notifyTurn(ref, runId, notice)
+    const dm = await active.client.directChannel(bot.id, owner.senderId, active.controller.signal).catch(() => undefined)
+    if (!dm || (ref.direct && dm !== ref.conversation)) {
+      if (ref.direct) await super.notifyTurn(ref, runId, notice)
+      return
+    }
+    const target = ref.direct ? ref : { surface: ref.surface, installation: ref.installation, direct: true, conversation: dm }
+    const text = `${approvalReference(approval.id)} needs your approval. Review the details before deciding.`
+    const url = `${this.publicUrl}/sessions/${encodeURIComponent(session.id)}`
+    const receipt = await this.deliverTurnReply(`mattermost:turn:${runId}:decision:${approval.id}`, target, runId,
+      { text, card: { kind: "link", text, label: "Review in Moyai", url } })
+    // Posting and adding buttons are separate: even on a failed PATCH the review link works.
+    if (receipt.messageId) await active.actions.approval(ref, dm, receipt.messageId, owner, runId, approval.id).catch(() => {})
+  }
+
   override async showTyping(ref: ConversationRef) {
     const receiver = this.active?.receiver
     if (receiver?.installation === ref.installation) receiver.typing(ref.conversation, ref.direct ? ref.replyRoot : ref.thread)
@@ -267,7 +393,9 @@ export class MattermostChat extends AgentChatSurface {
     const sent = replaced ? { id: replaced } : await client.send(ref.conversation, root, text, signal, files)
     const bot = receiver.bot
     if (isSessionPicker(reply.card) && bot?.installation === ref.installation) {
-      pickers.open(sent.id, ref, reply.card, bot, signal)
+      const native = ref.direct && await client.directChannel(bot.id, reply.card.scope.senderId, signal).catch(() => undefined) === ref.conversation
+        && await active.actions.menu(ref, sent.id, reply.card).catch(() => false)
+      if (!native) pickers.open(sent.id, ref, reply.card, bot, signal)
     }
     return { ref, messageId: sent.id }
   }

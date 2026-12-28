@@ -87,7 +87,11 @@ export abstract class AgentChatSurface {
   private readonly following = new Set<string>()
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
   /** The owner's account link when each watched turn was queued, so output stops if they unlink. */
-  protected readonly owners = new Map<string, { senderId: string; linkId: string; /** The turn came from the web app. */ web?: boolean }>()
+  protected readonly owners = new Map<string, {
+    senderId: string; linkId: string; web?: boolean
+    /** A durable watch must still own the original conversation, even for a private notification. */
+    watched?: ConversationRef
+  }>()
 
   constructor(
     readonly definition: AgentChatDefinition,
@@ -363,7 +367,7 @@ export abstract class AgentChatSurface {
    * so `unlink` stops the rest of a running turn's replies. A web turn also needs the
    * session to still hold the conversation and the owner to still be in it.
    */
-  private deliverTurnReply(key: string, ref: ConversationRef, runId: string, reply: string | AgentChatReply) {
+  protected deliverTurnReply(key: string, ref: ConversationRef, runId: string, reply: string | AgentChatReply) {
     return this.deliverReply(key, ref, reply, async () => {
       const owner = this.owners.get(runId)
       const run = owner && await this.store.getRun(runId)
@@ -371,10 +375,11 @@ export abstract class AgentChatSurface {
       const sender = session && await this.messages.linkedSender(ref.installation,
         { userId: session.userId, teamId: session.teamId }, owner.senderId)
       if (!owner || !session || sender?.linkId !== owner.linkId) throw new ReplyWithheld("The turn's owner is no longer linked.")
-      if (!owner.web) return
-      const conversationId = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
-      if (!await this.messages.ownsConversation(ref.installation, owner.senderId, conversationId, session)
-        || !await this.canRead(ref, owner.senderId)) {
+      if (!owner.web && !owner.watched) return
+      const origin = owner.watched ?? ref
+      const conversationId = origin.thread ? `${origin.conversation}:${origin.thread}` : origin.conversation
+      if (!await this.messages.ownsConversation(origin.installation, owner.senderId, conversationId, session)
+        || !await this.canRead(origin, owner.senderId)) {
         throw new ReplyWithheld("The turn's owner no longer shares this conversation.")
       }
     })
