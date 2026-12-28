@@ -4,12 +4,13 @@ import type { MattermostClient } from "./client.js"
 import { id, type Bot } from "./messages.js"
 
 const numbers = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+const selectLimit = 100
 const added = z.object({ event: z.literal("reaction_added"), data: z.object({ reaction: z.unknown() }),
   broadcast: z.object({ channel_id: z.string().optional() }).optional() })
 const reaction = z.object({ post_id: id, user_id: id, emoji_name: z.string() })
 type PickerCard = Extract<AgentChatCard, { kind: "picker" }>
 export type Setting = "model" | "harness" | "profile" | "effort" | "bot"
-export type ChatPicker = PickerCard & { scope: NonNullable<PickerCard["scope"]>; action: Setting }
+export type ChatPicker = PickerCard & { scope: NonNullable<PickerCard["scope"]>; action: Setting; control?: "select" | "buttons" }
 type Selection = Pick<ChatPicker, "scope" | "action">
 
 export function isSessionPicker(card?: AgentChatCard): card is ChatPicker {
@@ -18,14 +19,19 @@ export function isSessionPicker(card?: AgentChatCard): card is ChatPicker {
 }
 
 export function pickerReply(scope: ChatPicker["scope"], action: Setting, title: string,
-  values: string[], label: (value: string) => string): AgentChatReply {
-  const options = values.slice(0, numbers.length).map(id => ({ id, label: label(id) }))
-  const lines = [title, ...options.map(({ id, label }, i) =>
+  values: string[], label: (value: string) => string, control: ChatPicker["control"] = "buttons"): AgentChatReply {
+  const options = values.slice(0, control === "select" ? selectLimit : numbers.length).map(id => ({ id, label: label(id) }))
+  const numbered = options.slice(0, numbers.length)
+  const lines = [title, ...numbered.map(({ id, label }, i) =>
     `${i + 1}. ${action === "bot" ? `\`!bot ${id}\` — ` : ""}${label}`)]
-  if (values.length > options.length) {
-    lines.push(action === "model" ? "Filter with `!model ?part-of-name`." : `More: ${values.slice(options.length, 30).join(", ")}`)
+  if (values.length > numbered.length) {
+    lines.push(action === "model" ? "Filter with `!model ?part-of-name`." : `More: ${values.slice(numbered.length, 30).join(", ")}`)
   }
-  return { text: lines.join("\n"), card: { kind: "picker", action, title, options, scope } }
+  if (action === "model" && values.length > selectLimit) {
+    title += `\nShowing the first ${selectLimit}. Filter with \`!model ?part-of-name\`.`
+  }
+  const card: ChatPicker = { kind: "picker", action, title, options, scope, control }
+  return { text: lines.join("\n"), card }
 }
 
 type Menu = { ref: ConversationRef; picker: ChatPicker; expires: number }

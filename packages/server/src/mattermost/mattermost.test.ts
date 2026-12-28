@@ -223,8 +223,9 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  const click = async (post_id: string, token: string, user_id = "u1", channel_id = "dm") =>
-    (await app.inject({ method: "POST", url: "/hooks/mattermost/actions", payload: { post_id, user_id, channel_id, context: { token } } })).json()
+  const click = async (post_id: string, token: string, user_id = "u1", channel_id = "dm", selected_option?: string) =>
+    (await app.inject({ method: "POST", url: "/hooks/mattermost/actions",
+      payload: { post_id, user_id, channel_id, context: { token, selected_option } } })).json()
   return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions,
     reactions, react, responses, buttons, interaction, click }
 }
@@ -1069,21 +1070,90 @@ test("native DM choices bind the post, sender and current menu, with only one se
   const dm = dmDriver(h)
   await dm("!model", "firstmenu")
   await until(() => h.buttons.has("out2"), "first menu")
-  const first = h.buttons.get("out2")![1].integration
+  const first = h.buttons.get("out2")![0].integration
   assert.equal(first.url, "https://moyai.example.test/hooks/mattermost/actions")
   await dm("!model", "currentmenu")
   await until(() => h.buttons.has("out3"), "second menu")
-  const token = h.buttons.get("out3")![1].integration.context.token
+  const [select] = h.buttons.get("out3")!
+  assert.equal(select.type, "select")
+  assert.deepEqual(select.options?.[1], { text: "other-model", value: "1" })
+  const token = select.integration.context.token
   for (const args of [["out2", first.context.token], ["out2", token], ["out3", token, "u2"], ["out3", token, "u1", "c1"]]) {
-    assert.match((await h.click(args[0], args[1], args[2], args[3])).ephemeral_text, /no longer/)
+    assert.match((await h.click(args[0], args[1], args[2], args[3], "1")).ephemeral_text, /no longer/)
   }
+  for (const invalid of [undefined, "99", "-1", "other-model", "1\n!new"]) {
+    assert.match((await h.click("out3", token, "u1", "dm", invalid)).ephemeral_text, /no longer/)
+  }
+  await h.click("out3", token, "u1", "dm", "1")
+  assert.match((await h.click("out3", token, "u1", "dm", "0")).ephemeral_text, /no longer/)
+  const [save] = h.buttons.get("out3")!
+  assert.equal(save.type, "button")
+  assert.equal(save.name, "Save: other-model")
   assert.equal(h.sent.length, 3)
-  await Promise.all([h.click("out3", token), h.click("out3", token)])
+  const confirm = save.integration.context.token
+  assert.match((await h.click("out3", confirm, "u2")).ephemeral_text, /no longer/)
+  await Promise.all([h.click("out3", confirm), h.click("out3", confirm)])
   assert.equal(h.sent.length, 4)
   assert.match(h.sent[3].message, /other-model/)
   assert.equal(h.sent[3].root_id, "currentmenu")
   assert.deepEqual(h.buttons.get("out3"), [])
   assert.equal(h.starts.length, 0)
+})
+
+test("DM model select offers more than nine models, limits large catalogs and prioritizes exact searches", async t => {
+  const models = [...Array.from({ length: 110 }, (_, i) => `demo-${i}`), "demo"]
+  const h = await harness(t, undefined, models)
+  await h.link()
+  const dm = dmDriver(h)
+  assert.match(await dm("!model"), /Filter with `!model \?/)
+  await until(() => h.buttons.has("out2"), "large model select")
+  assert.match(h.edits.at(-1)!, /first 100.*!model \?/)
+  const [select] = h.buttons.get("out2")!
+  assert.equal(select.options?.length, 100)
+  assert.equal(select.options[99].text, "demo-99")
+  await h.click("out2", select.integration.context.token, "u1", "dm", "99")
+  const save = h.buttons.get("out2")![0]
+  assert.equal(save.name, "Save: demo-99")
+  await dm("!model ?demo")
+  await until(() => h.buttons.has("out3"), "filtered select")
+  assert.equal(h.buttons.get("out3")![0].options?.[0].text, "demo")
+  assert.match((await h.click("out2", save.integration.context.token)).ephemeral_text, /no longer/)
+  assert.equal(h.starts.length, 0)
+})
+
+test("DM harness, effort and profile selectors require Save and follow linked sessions", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("!harness claude-code example-model")
+  await dm("first task")
+  await dm("!profile save work")
+  for (const [command, expected, response] of [
+    ["!harness", "codex", /linked session.*codex/],
+    ["!effort", "high", /Reasoning effort: `high`/],
+    ["!profile", "work", /linked session.*claude-code.*example-model/],
+  ] as const) {
+    await dm(command)
+    const count = h.sent.length
+    const post = `out${count}`
+    await until(() => h.buttons.has(post), command)
+    const [select] = h.buttons.get(post)!
+    assert.equal(select.type, "select")
+    const option = select.options?.find(o => o.text.startsWith(expected))
+    assert.ok(option, expected)
+    await h.click(post, select.integration.context.token, "u1", "dm", option.value)
+    assert.equal(h.sent.length, count)
+    const [save] = h.buttons.get(post)!
+    assert.equal(save.name, `Save: ${expected}`)
+    await h.click(post, save.integration.context.token)
+    assert.equal(h.sent.length, count + 1)
+    assert.match(h.sent.at(-1)!.message, response)
+    assert.deepEqual(h.buttons.get(post), [])
+  }
+  await dm("second task")
+  assert.equal(h.starts.length, 2)
+  assert.notEqual(h.starts[0].sessionId, h.starts[1].sessionId)
+  assert.equal((await h.store.getSession(h.starts[1].sessionId))?.harnessId, "claude-code")
 })
 
 for (const direct of [true, false]) test(`approval buttons in a private DM for a ${direct ? "DM" : "channel"} turn survive loss of in-memory owner state`, async t => {
