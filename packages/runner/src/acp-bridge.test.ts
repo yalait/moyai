@@ -2907,9 +2907,14 @@ describe("ACP process reuse", () => {
     delete process.env[key]
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
-    assert.equal((await messages()).at(-1)!.mcpStartupWait, "5000")
-    await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+    await turn(bridge, { ...req, env: { ...req.env, [key]: "2000" } })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "2000")
+    // A run with personal secrets gets its own process without the gateway relay.
+    await turn(bridge, { ...req, personalSecrets: { TOKEN: "value" } })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+    await turn(bridge, { ...req, gatewayBaseUrl: "http://127.0.0.1/v1" })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, undefined)
   })
 
   it("strips the runner's NODE_ENV from directly launched adapters unless the turn overrides it", async t => {
@@ -3888,16 +3893,26 @@ describe("ACP process reuse", () => {
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
         terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Connector did not provide a safe error detail",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "HTTP 404: not_found", errorClass: "mcp.not_found",
+        detail: "Issue #13777 was deleted on Dec 21.",
         terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "not_found", message: output("Issue #13777 was deleted on Dec 21."), status: 404, tool: "get_issue", request_id: randomUUID() },
         }) }] } } } },
       { name: "litellm: grafana-query_prometheus", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Connector did not provide a safe error detail",
+        terminal: { rawOutput: { stdout: "Fetched page one", result: { content: [{ type: "text", text: output("Moyai tool error: github.checks_not_found\nNot available.") }] } } } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "cursor expired",
+        terminal: { rawOutput: { stdout: "Fetched page one", result: { content: [{ type: "text", text: "Error:" }, { type: "text", text: output("cursor expired") }] } } } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Unexpected response",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
       { name: "mcp__litellm__grafana-query_loki_logs", reason: "HTTP 502: upstream_error", errorClass: "mcp.upstream_error",
+        detail: "Loki query failed.",
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "upstream_error", message: output("Loki query failed."), status: 502 },
         }) }] } } } },
@@ -3985,6 +4000,8 @@ describe("ACP process reuse", () => {
       ["PostComment", "401: MCP server 'linear' requires authorization before tool 'linear-PostComment' can be called (upstream HTTP 401)", "upstream_auth", "HTTP 401: upstream_auth", 401],
       ["ListIssues", "MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "upstream_auth"],
       ["ListIssues", "403: MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      // GitHub words a single sign-on denial without a status any other pattern reads.
+      ["Search", "failed to get pull request: GET https://api.github.com/repos/acme/widgets/pulls/7: 403 Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "upstream_auth", "HTTP 403: upstream_auth", 403],
       ["Search", "Search timed out", "upstream_timeout", "request timed out"],
       ["Search", "Search timed out", "upstream_timeout", "request timed out", undefined, "HTTP 500 Internal Server Error"],
       ["Search", "HTTP 504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
@@ -4002,6 +4019,11 @@ describe("ACP process reuse", () => {
       ["grafana-query_tempo_metrics", "400 Bad Request", "http_error", "HTTP 400", 400],
       ["grafana-search_tempo_traces", "query parse error. Consult TraceQL docs tools: parse error at line 1, col 10: syntax error: unexpected }", "invalid_arguments", "invalid arguments"],
       ["grafana-search_tempo_traces", "could not parse response: syntax error", "tool_failed", "tool call failed"],
+      // A connector that could not decode one named argument rejected the call's input.
+      ["Search", "failed to search issues: failed to parse filter_json: Client error: Invalid filter JSON: could not decode the public filter format: json: unknown field \"not\"", "invalid_arguments", "invalid arguments"],
+      ["Search", "Search failed\nfailed to parse filter_json: Client error: unknown field", "tool_failed", "tool call failed"],
+      ["Search", "failed to parse filter_json: unexpected end of JSON input", "tool_failed", "tool call failed"],
+      ["Search", "failed to parse response_body: unexpected end of JSON input", "tool_failed", "tool call failed"],
       ["grafana-get_tempo_trace", "querying Tempo: reading response body: response body exceeds maximum size of 10485760 bytes; try narrowing your query", "response_too_large", "response too large"],
       ["grafana-query_tempo_metrics", "Query failed\n400 Bad Request", "tool_failed", "tool call failed"],
       ["grafana-query_tempo_metrics", "Query failed: 400 Internal Server Error", "tool_failed", "tool call failed"],
@@ -4094,6 +4116,44 @@ describe("ACP process reuse", () => {
       return [span.attributes["moyai.tool.error.type"], span.attributes["http.response.status_code"]]
     }), cases.map(([, , code, status]) => ["mcp." + code, status]))
     assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
+  })
+
+  it("records bounded connector error details for structured and fallback failures", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const secret = "sk-" + randomUUID()
+    const textResult = (text: string) => ({ result: { isError: true, content: [{ type: "text", text }] } })
+    const structured = (error: object) => textResult(JSON.stringify({ error }))
+    const cases = [
+      ["invalid_arguments", structured({ code: "invalid_arguments", message: "Invalid filter_json", retryable: false }), /filter_json/],
+      ["tool_failed", structured({ code: "tool_failed", detail: "Cursor expired. Authorization: Bearer " + secret,
+        message: "unused", retryable: false }), /Cursor expired/],
+      ["tool_failed", textResult("\nfailed to search issues: cursor expired\n" + secret), /cursor expired/],
+      ["tool_failed", textResult("cursor expired. " + "try another cursor ".repeat(25)), /cursor expired/],
+      ["tool_failed", textResult(""), /\S/],
+      ["tool_failed", structured({ code: "tool_failed", message: "Bearer " + secret }), /safe error detail/],
+    ] as const
+    const outcomes = cases.map(([, rawOutput]) => ({
+      name: "mcp__litellm__pylon-search_issues", terminal: { status: "failed", rawOutput },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [i, [code, , expected]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
+      const detail = span.attributes["moyai.tool.error.detail"]
+      assert.equal(typeof detail, "string")
+      assert.match(String(detail), expected)
+      assert.ok(String(detail).length <= 200)
+    }
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(secret))
   })
 
   it("records desktop acquisition failures without exposing display details", async t => {
