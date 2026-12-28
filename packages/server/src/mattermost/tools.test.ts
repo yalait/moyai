@@ -157,15 +157,17 @@ test("connector sign-in goes once to the owner's DM thread, never to the model o
   let kind = "G"
   const client = {
     channelType: async () => kind, isMember: async () => true,
-    send: async (channel: string, root: string, text: string) => sent.push([channel, root, text]),
+    send: async (channel: string, root: string, text: string) => { sent.push([channel, root, text]); return { id: "receipt" } },
   } as unknown as MattermostClient
   const store = { recordWebhookDelivery: async () => !sent.length } as never
   const url = "https://app.example/connect/private"
+  const pending: unknown[] = []
   const connectors = {
-    serversFor: async () => [
-      { id: "repo", name: "Repo", authType: "oauth2", authStatus: "needs_auth" },
-      { id: "docs", name: "Docs", authType: "oauth", authStatus: "connected" },
-    ] as never,
+    prepareCard: async (_user: string, id: string) => id === "hidden" ? undefined : {
+      server: { id, name: id, authType: "oauth2", authStatus: id === "docs" ? "connected" : "needs_auth" } as never,
+      completion: "before",
+    },
+    notePending: async (...args: unknown[]) => { pending.push(args) },
     connectUrl: () => url,
   }
   const tools = new MattermostTools(store, messages, client, async () => "installation", signal, undefined, connectors)
@@ -184,4 +186,9 @@ test("connector sign-in goes once to the owner's DM thread, never to the model o
   assert.equal(sent.length, 1)
   assert.deepEqual(sent[0].slice(0, 2), ["origin", "privateRoot"])
   assert.ok(sent[0][2].includes(url))
+  assert.equal(pending.length, 1)
+  assert.partialDeepStrictEqual(pending[0], [session.userId, "repo", {
+    surface: "mattermost", channel: "origin", ts: "receipt", threadTs: "privateRoot", linkId: "link", senderId: "sender",
+    originRunId: "run", sessionId: session.id, installation: "installation",
+  }, "before", "repo"])
 })

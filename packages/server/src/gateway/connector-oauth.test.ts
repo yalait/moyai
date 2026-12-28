@@ -203,6 +203,23 @@ describe("connector OAuth", () => {
     await store.deleteSession(live)
   })
 
+  it("queues a Mattermost connector wake without a Slack destination or interactive owner access", async () => {
+    const { gateway, calls } = fakeGateway()
+    const store = new MemoryStore()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    await waitingSession(store, "session-1")
+    const pending = card({ surface: "mattermost", channel: "dm", threadTs: "root" })
+    await flow.notePending("user-1", "linear-1", pending)
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[0]!.state)
+    const [wake] = await store.sessionWakes({ sessionId: "session-1" })
+    assert.equal(wake.slack, false)
+    assert.equal(wake.authorized, undefined)
+    assert.equal(wake.connectorId, "linear-1")
+    assert.deepEqual(wake.mattermost, { installation: pending.installation, senderId: pending.senderId,
+      linkId: pending.linkId, channel: "dm", replyRoot: "root" })
+  })
+
   it("recovers late Slack delivery despite a failed wake and unavailable status, without duplicates", async t => {
     let available = true
     const { gateway, calls } = fakeGateway({ status: () => {

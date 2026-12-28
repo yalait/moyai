@@ -21,10 +21,11 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, type WorkspaceSessions } from "../workspace/messages.js"
-import { MattermostApiError } from "./client.js"
+import { MattermostApiError, type MattermostClient } from "./client.js"
 import { MattermostChat } from "./index.js"
 import type { Post } from "./messages.js"
 import { MattermostWorkspace } from "./settings.js"
+import { mattermostContinuation, watchKey } from "./turn-watch.js"
 
 test("Mattermost is opt-in and configuration errors do not expose credentials", () => {
   assert.equal(loadConfig({}).mattermost, undefined)
@@ -54,6 +55,15 @@ async function until(condition: () => boolean, label: string) {
 
 function post(id: string, message: string, extra: Partial<Post> = {}): Post {
   return { id, message, channel_id: "c1", user_id: "u1", create_at: Date.now(), ...extra }
+}
+
+class TestChat extends MattermostChat {
+  async requestApproval(runId: string, approvalId: string, source: Record<string, string>) {
+    this.owners.set(runId, { senderId: source.senderId, linkId: source.linkId })
+    await this.notifyTurn({ surface: this.id, installation: (await this.currentInstallation())!, conversation: source.channel,
+      thread: source.threadTs, direct: source.delivery === "dm", replyRoot: source.replyRoot }, runId, { approvalId })
+    this.owners.delete(runId)
+  }
 }
 
 async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model", "other-model", config.defaultModel]) {
@@ -88,6 +98,8 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   }
   const sent: { channel_id: string; root_id?: string; message: string; file_ids?: string[] }[] = []
   const edits: string[] = []
+  const buttons = new Map<string, Parameters<MattermostClient["setActions"]>[1]>()
+  const interaction = { enabled: true }
   const history: Record<string, Post> = {}
   const requests: string[] = []
   const reactions: { post_id: string; user_id: string; emoji_name: string }[] = []
@@ -116,6 +128,11 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
       reactions.splice(index, 1)
       return res.writeHead(204).end()
     }
+    if (/^\/posts\/out\d+$/.test(path)) {
+      const id = path.split("/")[2]
+      const value = sent[Number(id.slice(3)) - 1]
+      if (value) return answer(post(id, value.message, { ...value, user_id: "bot" }))
+    }
     if (path.startsWith("/posts/") && req.method === "GET") return answer(history[path.split("/")[2]])
     let body = ""
     for await (const chunk of req) body += chunk
@@ -141,7 +158,15 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
       return answer({ id: `out${sent.length}` })
     }
     if (path.endsWith("/patch") && req.method === "PUT") {
-      edits.push(JSON.parse(body).message)
+      const patch = JSON.parse(body)
+      if (patch.props) {
+        if (!interaction.enabled) return res.writeHead(400).end()
+        const id = path.split("/")[2]
+        buttons.set(id, patch.props.attachments[0]?.actions ?? [])
+        const original = sent[Number(id.slice(3)) - 1]
+        if (original) history[id] = post(id, original.message, { ...original, user_id: "bot" })
+      }
+      if (patch.message) edits.push(patch.message)
       return answer({ id: path.split("/")[2] })
     }
     res.writeHead(404).end()
@@ -161,7 +186,7 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
   const address = server.address()
   assert.ok(address && typeof address !== "string")
   const settings = { baseUrl: `http://127.0.0.1:${address.port}/chat`, botToken: "test-bot" }
-  const chat = new MattermostChat(settings, store, config, sessions, {
+  const chat = new TestChat(settings, store, config, sessions, {
     listModels: async () => models.map(id => ({ id })),
     listEfforts: async () => ["low", "high"],
   }, pool)
@@ -198,7 +223,10 @@ async function harness(t: TestContext, pool?: pg.Pool, models = ["example-model"
     const result = await app.inject({ method: "POST", url: "/api/integrations/mattermost/link", payload: { code, allowTools: false } })
     assert.equal(result.statusCode, 200, result.body)
   }
-  return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions, reactions, react, responses }
+  const click = async (post_id: string, token: string, user_id = "u1", channel_id = "dm") =>
+    (await app.inject({ method: "POST", url: "/hooks/mattermost/actions", payload: { post_id, user_id, channel_id, context: { token } } })).json()
+  return { chat, surfaces, app, starts, sent, edits, history, sockets, send, link, requests, store, sessions, settings, socketActions,
+    reactions, react, responses, buttons, interaction, click }
 }
 
 test("Workspace bot settings require permission, verify before saving and never return credentials", async t => {
@@ -214,7 +242,10 @@ test("Workspace bot settings require permission, verify before saving and never 
     assert.equal((await request(method, undefined, "member")).statusCode, 403)
   }
   const initial = await request("GET")
-  assert.deepEqual(initial.json(), { revision: null, deployment: true, fallback: true, baseUrl: settings.baseUrl, username: "moyai", state: "running" })
+  const { lastConnectedAt, ...status } = initial.json()
+  assert.ok(Number.isFinite(Date.parse(lastConnectedAt)))
+  assert.deepEqual(status, { revision: null, deployment: true, fallback: true, baseUrl: settings.baseUrl, username: "moyai",
+    state: "running", actionsUrl: "https://moyai.example.test/hooks/mattermost/actions" })
   await link()
   const installation = await chat.currentInstallation()
   for (const change of [{ botToken: "bad-secret" }, { botToken: undefined }, { baseUrl: "http://chat.example" },
@@ -483,6 +514,7 @@ test("web sync connects only an eligible owner's session, never replacing an act
 
 test("number reactions pick only the owner's verified, current menu once and never start a task", async t => {
   const h = await harness(t)
+  h.interaction.enabled = false // server does not allow interactive attachments
   await h.link()
   const dm = dmDriver(h)
   const menu = await dm("!model", "pickmodel")
@@ -497,19 +529,24 @@ test("number reactions pick only the owner's verified, current menu once and nev
   assert.equal(h.sent.at(-1)?.root_id, "pickmodel")
   assert.match(h.sent.at(-1)!.message, /other-model/)
   assert.equal(h.requests.filter(r => r === `/posts/${postId}/reactions`).length, 2)
+  const waitForMenu = () => until(() => h.reactions.some(r => r.post_id === `out${h.sent.length}` && r.user_id === "bot"), "fallback menu")
   await dm("!profile save demo")
   await dm("!effort")
+  await waitForMenu()
   h.react(`out${h.sent.length}`, "two")
   await until(() => h.sent.at(-1)!.message.includes("Reasoning effort: `high`"), "effort selected")
   const filtered = await dm("!model ?example")
   assert.match(filtered, /1\. `example-model`/)
   assert.doesNotMatch(filtered, /2\. `other-model`/)
+  await waitForMenu()
   h.react(`out${h.sent.length}`, "one")
-  await until(() => h.sent.at(-1)!.message.includes("example-model") && !h.sent.at(-1)!.message.includes("React with"), "filtered selection")
+  await until(() => h.sent.at(-1)!.message.includes("example-model") && !h.sent.at(-1)!.message.includes("Choose an option"), "filtered selection")
   await dm("!profile")
+  await waitForMenu()
   h.react(`out${h.sent.length}`, "one")
-  await until(() => h.sent.at(-1)!.message.includes("other-model") && !h.sent.at(-1)!.message.includes("React with"), "profile selected")
+  await until(() => h.sent.at(-1)!.message.includes("other-model") && !h.sent.at(-1)!.message.includes("Choose an option"), "profile selected")
   await dm("!model")
+  await waitForMenu()
   const old = `out${h.sent.length}`
   await dm("!new")
   h.react(old, "one")
@@ -879,10 +916,14 @@ test("!bot runs only the linked user's enabled non-incognito bot through the sha
   }))
   await h.store.upsertBot({ ...bot, id: "private", incognito: true })
   await h.store.upsertBot({ ...bot, id: "theirs", ownerId: "other" })
-  assert.equal(await dm("!bot"), "`!bot mine` — Research")
+  const menu = await dm("!bot")
+  assert.match(menu, /`!bot mine` — Research/)
+  assert.doesNotMatch(menu, /private|theirs/)
+  await until(() => h.buttons.has("out2"), "bot picker")
   assert.match(await dm("!bot private"), /unavailable/)
   assert.match(await dm("!bot theirs"), /unavailable/)
-  assert.match(await dm("!bot mine"), /Connected to bot/)
+  await h.click("out2", h.buttons.get("out2")![0].integration.context.token)
+  assert.match(h.sent.at(-1)!.message, /Connected to bot/)
   assert.match(await dm("!harness claude-code"), /bot's settings/)
   assert.equal(h.starts.length, 0)
   await dm("do research")
@@ -961,4 +1002,117 @@ test("only an approved root receives a reply; an agent-created thread has its ow
   h.send(post("follow", "next question", { root_id: result.id }))
   await until(() => h.starts.length === 3, "owner follows up without a mention")
   assert.equal(h.starts[2].sessionId, child.id)
+})
+
+test("native DM choices bind the post, sender and current menu, with only one selection", async t => {
+  const h = await harness(t)
+  await h.link()
+  const dm = dmDriver(h)
+  await dm("!model", "firstmenu")
+  await until(() => h.buttons.has("out2"), "first menu")
+  const first = h.buttons.get("out2")![1].integration
+  assert.equal(first.url, "https://moyai.example.test/hooks/mattermost/actions")
+  await dm("!model", "currentmenu")
+  await until(() => h.buttons.has("out3"), "second menu")
+  const token = h.buttons.get("out3")![1].integration.context.token
+  for (const args of [["out2", first.context.token], ["out2", token], ["out3", token, "u2"], ["out3", token, "u1", "c1"]]) {
+    assert.match((await h.click(args[0], args[1], args[2], args[3])).ephemeral_text, /no longer/)
+  }
+  assert.equal(h.sent.length, 3)
+  await Promise.all([h.click("out3", token), h.click("out3", token)])
+  assert.equal(h.sent.length, 4)
+  assert.match(h.sent[3].message, /other-model/)
+  assert.equal(h.sent[3].root_id, "currentmenu")
+  assert.deepEqual(h.buttons.get("out3"), [])
+  assert.equal(h.starts.length, 0)
+})
+
+for (const direct of [true, false]) test(`approval buttons in a private DM for a ${direct ? "DM" : "channel"} turn survive loss of in-memory owner state`, async t => {
+  const h = await harness(t)
+  await h.link()
+  if (direct) await dmDriver(h)("work", "request")
+  else h.send(post("request", "@moyai work"))
+  await until(() => h.sent.length === 2, "first answer")
+  const { sessionId, message } = h.starts[0]
+  const session = (await h.store.getSession(sessionId))!
+  const [first] = await h.store.listRuns(sessionId)
+  const run = { ...first, id: randomUUID(), status: "waiting_approval" as const, finishedAt: null,
+    writerEpoch: session.writerEpoch, sandboxId: session.sandboxId }
+  await h.store.createRun(run)
+  await h.store.updateSession(sessionId, { status: "waiting_approval" })
+  const approval = await h.store.createApproval({
+    id: randomUUID(), sessionId, runId: run.id, toolName: "exec", input: {}, summary: "private command",
+    status: "pending", createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+  })
+  h.sessions.decideApproval = async (id, approved, userId) => {
+    assert.equal(id, approval.id)
+    assert.equal(userId, session.userId)
+    const result = await h.store.changeApproval(approval, session, {
+      status: approved ? "approved" : "denied", decidedAt: new Date().toISOString(), decidedBy: userId, always: false,
+    })
+    assert.ok(result)
+    return result
+  }
+  await h.chat.requestApproval(run.id, approval.id, message!.source)
+  assert.equal(h.buttons.size, 1)
+  const [[postId, actions]] = h.buttons
+  assert.equal(h.sent.at(-1)!.channel_id, "dm")
+  assert.equal(h.sent.at(-1)!.root_id, direct ? "request" : undefined)
+  assert.match(h.sent.at(-1)!.message, /Review in Moyai/)
+  assert.doesNotMatch(JSON.stringify(h.sent), /private command/)
+  assert.deepEqual(actions.map(a => a.name), ["Approve once", "Deny"])
+  const token = actions[direct ? 0 : 1].integration.context.token
+  await h.click(postId, token, "u2")
+  await h.click(postId, token, "u1", "c1")
+  await h.click(postId, `bad${token}`)
+  await h.click("wrong", token)
+  assert.equal((await h.store.getApproval(approval.id))?.status, "pending")
+  assert.equal((await h.click(postId, token)).ephemeral_text, direct ? "Approved once." : "Denied.")
+  assert.deepEqual(h.buttons.get(postId), [])
+  assert.match((await h.click(postId, actions[1].integration.context.token)).ephemeral_text, /no longer/)
+  assert.equal((await h.store.getApproval(approval.id))?.status, direct ? "approved" : "denied")
+  await h.store.appendEvent(session.id, run.id, "assistant_message", { text: "after approval" })
+  await h.chat.recover()
+  await until(() => h.sent.some(p => p.message === "after approval"), "recovered answer")
+  const answer = h.sent.find(p => p.message === "after approval")!
+  assert.equal(answer.channel_id, direct ? "dm" : "c1")
+  assert.equal(answer.root_id, "request")
+})
+
+test("a connector wake requires matching DM consent, resumes only its thread and cannot replay post permissions", async t => {
+  const h = await harness(t)
+  await h.link()
+  await dmDriver(h)("use the connector", "question")
+  const session = (await h.store.getSession(h.starts[0].sessionId))!
+  const [origin] = await h.store.listRuns(session.id)
+  const { linkId, senderId, channel, replyRoot } = h.starts[0].message!.source
+  const installation = (await h.chat.currentInstallation())!
+  const box = new SecretBox(config.sessionSecret)
+  const target = { installation, senderId, linkId, channel, replyRoot }
+  const wake = { id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
+    originRunId: origin.id, slack: false as const, mattermost: target, connectorId: "repo", prompt: "Resume", dueAt: null }
+  assert.equal(await mattermostContinuation(h.store, box, session, wake), undefined)
+  const key = `mattermost:sender:${installation}:${senderId}`
+  await h.store.updateGatewayGrant(key, async raw => box.seal(key, { ...box.open<object>(key, raw), allowTools: true }))
+  for (const change of [{ linkId: "old" }, { senderId: "someone" }, { channel: "other" }, { replyRoot: "other" }]) {
+    assert.equal(await mattermostContinuation(h.store, box, session, { ...wake, mattermost: { ...target, ...change } }), undefined)
+  }
+  const continuation = await mattermostContinuation(h.store, box, session, wake)
+  assert.ok(continuation)
+  const source = { ...continuation.message.source, connectorId: wake.connectorId }
+  assert.ok(!("mattermostTarget" in source))
+  await h.chat.turnAccess(session, source)
+  const run = { ...origin, id: randomUUID(), initiatorSource: "connector" as const }
+  await h.store.createRun(run)
+  await continuation.onQueued(h.store, run.id, 0)
+  await h.store.appendEvent(session.id, run.id, "assistant_message", { text: "connector result" })
+  await h.chat.recover()
+  await until(() => h.sent.at(-1)?.message === "connector result", "connector answer")
+  assert.equal(h.sent.at(-1)?.root_id, replyRoot)
+  await h.chat.recover()
+  assert.equal(h.sent.filter(p => p.message === "connector result").length, 1)
+  await h.store.updateGatewayGrant(key, async () => null)
+  await assert.rejects(h.chat.turnAccess(session, source))
+  assert.equal(await mattermostContinuation(h.store, box, session, wake), undefined)
+  assert.equal(await h.store.getGatewayGrant(watchKey(installation, run.id)), null)
 })

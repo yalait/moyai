@@ -238,9 +238,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
     : undefined
   if (connectorFlow) {
-    connectorFlow.onConnected(async ({ server, pending }) => {
+    connectorFlow.onConnected(async ({ userId, server, pending }) => {
       for (const card of pending) {
-        if (slack) {
+        if (card.surface === "mattermost") {
+          await mattermost?.connectorConnected(userId, card).catch(() => console.warn("Could not update a Mattermost connector card."))
+        } else if (slack) {
           await slack.updateMessage(card.installation, card.channel, card.ts,
             `✅ Connected to ${server.name}. Picking up its tools when the session resumes.`,
           ).catch(() => console.warn("Could not update a Slack connector card."))

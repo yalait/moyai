@@ -18,8 +18,9 @@ export class ConnectorOAuthError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
 }
 
-/** A posted Slack card to flip, and the session to wake, once this person's OAuth completes. */
+/** A posted chat card to update, and the session to wake, once this person's OAuth completes. */
 export interface PendingConnectorCard {
+  surface?: "slack" | "mattermost" // old cards are Slack
   installation: string
   channel: string
   ts: string
@@ -94,7 +95,7 @@ export class ConnectorOAuth {
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
     if (!isMcpHeaderId(server.id)) {
-      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Connectors instead.")
+      throw new ConnectorOAuthError("This connector cannot resume from chat. Connect it from Connectors instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
     await this.decorateAuthStatus(userId, [server])
@@ -188,7 +189,7 @@ export class ConnectorOAuth {
     return { cards, completion }
   }
 
-  /** Commit the Slack receipt together with either a pending card or its wake. */
+  /** Commit the chat receipt together with either a pending card or its wake. */
   async notePending(userId: string, serverId: string, card: PendingConnectorCard,
     observed: string | null = null, name = serverId): Promise<void> {
     const key = pendingKey(userId, serverId)
@@ -218,7 +219,9 @@ export class ConnectorOAuth {
     if (await tx.hasWebhookDelivery(receipt)) return true
     await tx.saveWake({
       id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
-      originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
+      originRunId: card.originRunId, slack: card.surface === "mattermost" ? false : { linkId: card.linkId, senderId: card.senderId },
+      ...(card.surface === "mattermost" && { mattermost: { installation: card.installation, channel: card.channel,
+        replyRoot: card.threadTs, linkId: card.linkId, senderId: card.senderId } }),
       prompt: "The requested connector is now authorized. Discover its tools with ToolSearch if available and continue the waiting task now. Report the result or blocker in the original conversation.",
       dueAt: new Date().toISOString(),
     })

@@ -277,6 +277,9 @@ export interface MattermostStatus {
   baseUrl?: string
   username?: string
   state: "disconnected" | "connecting" | "running" | "standby" | "unavailable"
+  lastConnectedAt?: string
+  actionsUrl?: string
+  issue?: "credentials" | "rate-limited" | "connection"
 }
 
 /** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */

@@ -71,6 +71,13 @@ export default function Mattermost() {
           : status.fallback ? "These credentials override the bot configured by your deployment."
           : status.revision ? "Send the bot a direct message with “link” to connect your account."
           : "Connect a bot account from your Mattermost server."}</p>
+        {status.issue && <p role="status">{status.issue === "credentials" ? "Check the bot token and permissions."
+          : status.issue === "rate-limited" ? "Mattermost is rate limiting requests. Retrying automatically."
+          : "Check the server URL and WebSocket connection. Retrying automatically."}</p>}
+        {status.lastConnectedAt && <p>Last WebSocket connection: {new Date(status.lastConnectedAt).toLocaleString()}</p>}
+        {status.baseUrl && <p>{status.actionsUrl
+          ? <>For private buttons, allow Mattermost to POST to <code>{status.actionsUrl}</code>.</>
+          : "Set an HTTPS public URL in Moyai to enable private buttons."}</p>}
       </div>
       <div className="management-actions">
         {status.baseUrl && <Button variant="outline" disabled={busy} onClick={() => submit()}>{busy && !dialog ? "Testing…" : "Test connection"}</Button>}
