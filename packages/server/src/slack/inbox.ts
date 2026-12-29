@@ -9,6 +9,8 @@ import { slackDecision, type SlackEventTelemetry } from "./telemetry.js"
 export type SlackCommand =
   | SessionCommand
   | { action: "allow" | "revoke"; target: string }
+  /** `button` marks a press of Slack's own stop button instead of a typed command. */
+  | { action: "stop"; button?: true }
   | { action: "sleep" }
 
 export interface SlackRequest {
@@ -60,7 +62,7 @@ export function slackMessageId(channel: string, ts: string, managedBotId?: strin
 
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
-    eventType: request.isMention ? "app_mention" : "message" }
+    eventType: request.telemetry?.eventType ?? (request.isMention ? "app_mention" : "message") }
 }
 
 async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {
