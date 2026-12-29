@@ -18,7 +18,7 @@ import { parseSessionCommand, type ChatSessions } from "../agentchat/commands.js
 import { goalCommand, setSessionModel } from "../agentchat/session-actions.js"
 import { chatSwitch, SessionCatalog, type ChatSwitch, type HarnessCatalog } from "../agentchat/session-catalog.js"
 
-export type SlackWorkspaceSessions = ChatSessions & Partial<Pick<SessionOrchestrator, "decideApproval">>
+export type SlackWorkspaceSessions = ChatSessions & Partial<Pick<SessionOrchestrator, "decideApproval" | "interruptSession">>
 export type SlackModelCatalog = (
   userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean; fallback?: boolean },
 ) => ReturnType<LiteLLMGateway["listModels"]>
@@ -36,6 +36,7 @@ export const slackCommandHelp = [
   "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
+  "• `!stop` — stop the running task; anyone who can steer this session can use it",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!pin` and `!unpin` — pin this session in your own Moyai sidebar, or remove the pin",
@@ -57,6 +58,8 @@ export function opensSession(command: SlackCommand | undefined): command is Open
 export function changesSettings(command: SlackCommand | undefined) {
   return command?.action === "model" || command?.action === "agent" || command?.action === "effort" || command?.action === "profile"
 }
+
+export const nothingRunning = "Nothing is running here. To stop a task, send `!stop` in its thread."
 
 export const pinnedReply = (pinned: boolean) => pinned
   ? "Pinned in your Moyai sidebar." : "Unpinned. It’s still in your Moyai sidebar."
@@ -85,6 +88,7 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     if (target) return { action, target: target[1] }
     return prefixed ? { action: "help" } : undefined
   }
+  if (prefixed && action === "stop" && !rest.length) return { action: "stop" }
   return parseSessionCommand(commandText)
 }
 
@@ -334,6 +338,29 @@ export class SlackSessionCommands {
     const here = threadTs ? "This thread" : "This chat"
     const suffix = rebound ? ` ${here} now continues there.` : ` Follow it in Moyai; ${here.toLowerCase()} stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /**
+   * Stops the active run, like Stop task in the web app. Callers check that the
+   * sender may steer. They run this while routing, because a follow-up waiting
+   * for the same run would otherwise hold the stop behind it.
+   */
+  async stop({ installation, message }: Pick<SlackRequest, "installation" | "message">, owner: SenderProfile, conversationId: string) {
+    const failed = "I couldn’t stop the task. Try again, or use Stop task in Moyai."
+    const session = await this.messages.conversationSession(installation, owner.senderId, owner.account.userId, conversationId)
+    if (!session || session.teamId !== owner.account.teamId) return nothingRunning
+    // The inbox repeats a request whose reply was not delivered. By then a newer task may be running, so each request stops at most once.
+    if (!await this.store.recordWebhookDelivery(`slack:stop:${installation}:${message.id}`, "slack")) {
+      return "I already handled that stop. If a task is still running, send `!stop` again."
+    }
+    try {
+      if (await this.sessions.interruptSession?.(session.id)) return "Stopping the task."
+    } catch {
+      return failed
+    }
+    // The runner can also refuse the interrupt while the task is still open.
+    const runs = await this.store.listRuns(session.id)
+    return runs.some(({ status }) => status === "queued" || status === "running" || status === "waiting_approval") ? failed : nothingRunning
   }
 
   /** A pin belongs to the person who sent the command, not to the session's owner. */
