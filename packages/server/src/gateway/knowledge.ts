@@ -26,6 +26,9 @@ async function send(request: Request, path: string, method = "GET", input?: obje
     method, signal: AbortSignal.timeout(10000), headers: { "content-type": "application/json" }, body: JSON.stringify(input),
   })
   const data = await response.json().catch(() => null)
+  // Every refusal below reaches the caller as one of three messages. The status rides on the error so a
+  // caller that reports the failure can record the cause, and a handled refusal records nothing.
+  const refused = (error: AccountError) => Object.assign(error, { upstreamStatus: response.status })
   if (path.startsWith(memory + "?")) {
     if (response.status === 404 || (response.ok && legacy.safeParse(data).success)) return { setup: "upgrade" }
     const error = problem.safeParse(data).data
@@ -33,9 +36,9 @@ async function send(request: Request, path: string, method = "GET", input?: obje
       "Content search requires a gateway user or an authenticated agent.",
     )) return { setup: "enable" }
   }
-  if ([401, 403, 404].includes(response.status)) throw forbidden()
-  if (response.status === 400 || response.status === 422) throw new KnowledgeRejected()
-  if (!response.ok) throw new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502)
+  if ([401, 403, 404].includes(response.status)) throw refused(forbidden())
+  if (response.status === 400 || response.status === 422) throw refused(new KnowledgeRejected())
+  if (!response.ok) throw refused(new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502))
   return data
 }
 
@@ -139,7 +142,9 @@ export class Knowledge {
     return z.object({ memory_id: z.string().uuid() }).parse(row)
   }
 
-  async change(id: string, content?: string) {
+  /** Replaces or deletes a fact. Naming another space moves it there under a new memory_id. */
+  async change(id: string, content?: string, scope?: Scope, scopeId?: string): Promise<{ ok: true; memory_id?: string }> {
+    if (scopeId && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
     const path = memory + "/fact/" + id
     // Look up the authoritative scope before modifying by ID. A bot credential
     // can see other registered agents, and a user can also see personal notes.
@@ -155,6 +160,25 @@ export class Knowledge {
     }
     entry ??= KnowledgeEntry.parse(await send(request, path))
     if (!entry.can_edit || this.target(entry.scope, entry.scope_id).request !== request) throw forbidden()
+    if (content !== undefined && scope && (scope !== entry.scope || (scopeId && scopeId !== entry.scope_id))) {
+      // The gateway keeps a fact in the space it was saved in, so a move saves
+      // a copy in the new space first and then removes the original.
+      const copy = await this.save(content, scope, scopeId)
+      const moved = { ok: true as const, memory_id: copy.memory_id }
+      try {
+        await send(request, path, "DELETE")
+      } catch (error) {
+        // A lost response can hide a delete that went through, so look before
+        // undoing: the copy goes only while the original is known to remain.
+        // Only a 404 says it is gone: a denied or failed read leaves the outcome unknown.
+        const original = await request(path, { method: "GET", signal: AbortSignal.timeout(10000) })
+          .then(r => r.ok ? "present" : r.status === 404 ? "gone" : "unknown", () => "unknown")
+        if (original === "gone") return moved
+        if (original === "present" && await this.change(copy.memory_id).then(() => true, () => false)) throw error
+        throw new AccountError("This entry may now be saved in both spaces. Check both and delete the one you don’t want.", 502)
+      }
+      return moved
+    }
     await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
     return { ok: true }
   }

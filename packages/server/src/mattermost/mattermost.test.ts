@@ -868,12 +868,12 @@ test("plain switches use Slack's model matching and only the first switch starts
   assert.match(await dm("change my model to gpt"), /Several models match/)
   assert.equal((await h.store.getSession(first))?.modelId, "vendor/gpt-5")
   assert.match(await dm("switch the model to haiku", "switch1"), /vendor\/claude-haiku-4-5/)
-  assert.match(await dm("Please switch the harness to Claude Code with model gpt-5."), /linked session.*claude-code.*vendor\/gpt-5/)
+  assert.match(await dm("Please switch the harness to Claude Code with model gpt-5."), /in this session.*claude-code.*vendor\/gpt-5/)
   h.send(post("switch1", "switch the model to haiku", { channel_id: "dm" }))
   await dm("switch to the bugfix branch")
   await dm("switch to gpt")
   assert.deepEqual(h.starts.map(turn => turn.message?.text), ["use codex with haiku", "switch to the bugfix branch", "switch to gpt"])
-  assert.notEqual(h.starts[1].sessionId, first)
+  assert.equal(h.starts[1].sessionId, first)
   assert.equal((await h.store.getSession(h.starts[1].sessionId))?.modelId, "vendor/gpt-5")
 })
 
@@ -887,16 +887,17 @@ test("a public switch refusal never exposes private model suggestions", async t 
   assert.equal(h.starts.length, 0)
 })
 
-test("switching an existing session rebinds the DM; typing goes over the original socket", async t => {
+test("switching a compatible harness keeps the DM session and the original typing socket", async t => {
   const h = await harness(t)
   await h.link()
   const dm = dmDriver(h)
   await dm("!harness claude-code example-model")
   await dm("one")
   const first = h.starts[0].sessionId
-  assert.match(await dm("!harness codex other-model"), /linked session.*codex.*other-model/)
+  assert.match(await dm("!harness codex other-model"), /in this session.*codex.*other-model/)
   await dm("two")
-  assert.notEqual(h.starts[1].sessionId, first)
+  assert.equal(h.starts[1].sessionId, first)
+  assert.equal((await h.store.listSessions()).length, 1)
   const session = await h.store.getSession(h.starts[1].sessionId)
   assert.equal(session?.modelId, "other-model")
   assert.equal(session?.harnessId, "codex")
@@ -1011,10 +1012,24 @@ test("organization steering is opt-in, prompt-only and never revives grants afte
   assert.match(await h.ask("again", "now allowed", "u2"), /answer 4/)
 })
 
+test("switching a compatible harness keeps the thread and its explicit grants", async t => {
+  const h = await sharedThread(t)
+  const first = (await h.store.getSession(h.starts[0].sessionId))!
+  const next = first.harnessId === "codex" ? "claude-code" : "codex"
+  assert.match(await h.ask("grant", "!allow @colleague"), /can now steer/)
+  assert.match(await h.ask("switch", `!harness ${next} example-model`), /in this session/)
+  await h.ask("continue", "continue here", "u2")
+  assert.equal(h.starts[1].sessionId, first.id)
+  assert.equal(h.starts[1].initiator?.userId, "other")
+  assert.equal((await h.store.getSession(first.id))?.harnessId, next)
+})
+
 test("organization steering follows a linked harness but never a detached session", async t => {
   const h = await sharedThread(t)
   await h.policy(true)
   const first = (await h.store.getSession(h.starts[0].sessionId))!
+  // A runtime that no longer matches the blueprint still requires a linked session.
+  await h.store.updateSession(first.id, { runtimeProfile: first.runtimeProfile === "portable" ? "fast-sandbox" : "portable" })
   const next = first.harnessId === "codex" ? "claude-code" : "codex"
   assert.match(await h.ask("switch", `!harness ${next} example-model`), /linked session/)
   await h.ask("linked", "continue on the new harness", "u2")
@@ -1306,7 +1321,7 @@ test("DM model select offers more than nine models, limits large catalogs and pr
   assert.equal(h.starts.length, 0)
 })
 
-test("DM harness, effort and profile selectors require Save and follow linked sessions", async t => {
+test("DM harness, effort and profile selectors require Save and keep a compatible session", async t => {
   const h = await harness(t)
   await h.link()
   const dm = dmDriver(h)
@@ -1314,9 +1329,9 @@ test("DM harness, effort and profile selectors require Save and follow linked se
   await dm("first task")
   await dm("!profile save work")
   for (const [command, expected, response] of [
-    ["!harness", "codex", /linked session.*codex/],
+    ["!harness", "codex", /in this session.*codex/],
     ["!effort", "high", /Reasoning effort: `high`/],
-    ["!profile", "work", /linked session.*claude-code.*example-model/],
+    ["!profile", "work", /in this session.*claude-code.*example-model/],
   ] as const) {
     await dm(command)
     const count = h.sent.length
@@ -1337,7 +1352,7 @@ test("DM harness, effort and profile selectors require Save and follow linked se
   }
   await dm("second task")
   assert.equal(h.starts.length, 2)
-  assert.notEqual(h.starts[0].sessionId, h.starts[1].sessionId)
+  assert.equal(h.starts[0].sessionId, h.starts[1].sessionId)
   assert.equal((await h.store.getSession(h.starts[1].sessionId))?.harnessId, "claude-code")
 })
 

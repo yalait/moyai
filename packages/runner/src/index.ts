@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, timingSafeEqual, verify } from "node:crypto"
 import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
@@ -40,7 +40,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -109,6 +109,13 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /**
+   * The runner serves a person's own machine instead of a sandbox: it only answers
+   * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
+   */
+  local?: boolean
+  /** The `x-moyai-local-key` header a local runner requires, except on routes with a token of their own. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
+  localKey?: string
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
@@ -221,6 +228,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  const localRunner = options.local ?? process.env.MOYAI_RUNNER_LOCAL === "true"
+  const localKey = options.localKey ?? process.env.MOYAI_RUNNER_LOCAL_KEY
+  // Agents inherit this environment.
+  delete process.env.MOYAI_RUNNER_LOCAL_KEY
+  // No network boundary surrounds a local runner, so another user of the computer or a web page
+  // could otherwise reach it directly, or by pointing its own hostname at loopback.
+  if (localRunner) app.addHook("onRequest", async (request, reply) => {
+    const loopback = (value?: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value ?? "")
+    const { host, origin } = request.headers
+    if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
+      return reply.status(403).send({ error: "Forbidden" })
+    }
+    if (request.routeOptions.config.ownToken) return
+    const supplied = Buffer.from(String(request.headers["x-moyai-local-key"] ?? ""))
+    const expected = Buffer.from(localKey ?? "")
+    if (localKey !== undefined && (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))) {
+      return reply.status(401).send({ error: "Unauthorized" })
+    }
+  })
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
@@ -241,6 +267,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    if (agentIsolation) await resetBrowser()
     memoryMonitor = startMemoryMonitor({
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
@@ -248,8 +275,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     })
     const runnerUid = process.getuid?.()
     oomGuard = startOomGuard({
-      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
-      protectUid: agentIsolation ? runnerUid : undefined,
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers and the desktop browser alone.
+      protectUids: agentIsolation && runnerUid !== undefined ? [runnerUid, browserUid] : [],
       harnessPids: () => bridge.harnessPids(),
       protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
@@ -274,7 +301,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
@@ -414,7 +441,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const body = request.body as {
       runId?: unknown; sessionId?: unknown; writerEpoch?: unknown
-      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; slackToken?: unknown
+      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; adminMcp?: unknown; slackToken?: unknown
       admissionScope?: unknown
     } | null | undefined
     if (!body || typeof body.runId !== "string" || !body.runId
@@ -447,7 +474,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken,
+        gatewayMcpToken, adminMcp: body.adminMcp === true,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -1139,7 +1166,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           previousPrincipal = parsed.initiatorUserId ?? null
           nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
-          if (parsed.restoreUrl) {
+          // A local session folder outlives its runner and holds files no checkpoint has,
+          // so it is the workspace. Only an empty or half-restored folder is restored.
+          const keepFolder = localRunner && !isRestorePending() &&
+            (await readdir(workspaceDir).catch(() => [])).length > 0
+          if (parsed.restoreUrl && !keepFolder) {
             if (!principalChanged) await resetAgent()
             await bridge.clear()
             let nativeRestored = false

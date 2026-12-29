@@ -19,6 +19,7 @@ import { goalStateLabel, needsYou, type OrganizationAction } from "./components/
 import { ArtifactLibrary } from "./components/ArtifactLibrary"
 import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
+import { AgentsPanel } from "./components/AgentsPanel"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
@@ -1137,7 +1138,8 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions} ownerName={account?.name}
+        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
+          harnesses={harnesses} models={models} defaults={defaults} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
@@ -1160,6 +1162,8 @@ function App({ account, onAccountChange }: {
                   <PanelHeader title="Skills" />
                   <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
                 </div></div>)}
+            {route.section === "agents" && <AgentsPanel key={account?.id} query={route.q}
+              onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
             {route.section === "mcp" && <ConnectorsPanel query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
           </Customizations>

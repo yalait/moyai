@@ -11,6 +11,7 @@ const COMMANDS = [
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/harness", description: "Choose the harness that runs this session" },
   { name: "/open", description: "Open this session in the browser" },
+  { name: "/browser", description: "Open Moyai in the browser" },
   { name: "/status", description: "Show the server, account and session" },
   { name: "/exit", description: "Quit" },
 ]
@@ -26,21 +27,17 @@ export interface ReplOptions {
   version: string
 }
 
-// Mo, a small moai: two pixels to a cell, drawn from this grid.
-const MO = [
-  "....lllll....", "..lllllllll..", ".lllllllllll.", ".bbbbbbbbbbb.", ".bbiwbbbiwbb.", ".bbiibbbiibb.",
-  ".bppbbbbbppb.", ".bbbibbbibbb.", ".bbbbiiibbbb.", "..bbbbbbbbb..", "...bbbbbbb...", "...bb...bb...",
+// The Moyai logo, a moai in profile: two pixels to a cell, in the terminal's own text color so it shows on dark and light.
+const LOGO = [
+  ".....#######....", "....#########...", "....##########..", ".##.###########.", ".##.###.....###.", ".##.####.##.....",
+  ".##.####.###....", ".##.####.####...", ".##.####.#####..", ".##.#####.......", "....##########..", "....######......",
+  "....#########...", "....#.#######...", "..###.########..", ".####.#########.",
 ]
-const INK: Record<string, string> = { l: "#8794ff", b: "#3a4cff", i: "#0b1033", w: "#ffffff", p: "#ff9ecb" }
-const SPARKLES = [["✦ ", "  "], ["  ", " ✧"], ["  ", "  "], ["· ", "  "], ["  ", " ✦"], ["  ", "  "]]
-const PLAIN_MO = ["  ✦ ╭───────╮  ", "    │ ◕   ◕ │ ✧", "  · │   ‿   │  ", "    ╰─┬───┬─╯ ✦"]
 
-function mascot(theme: Theme): string[] {
-  if (!theme.pixels("#ffffff", "")) return PLAIN_MO
-  return SPARKLES.map(([before, after], row) => theme.warning(before)
-    + [...MO[row * 2]].map((top, column) => theme.pixels(INK[top] ?? "", INK[MO[row * 2 + 1][column]] ?? "")).join("")
-    + theme.warning(after))
-}
+const mascot = () => Array.from({ length: LOGO.length / 2 }, (_, row) => [...LOGO[row * 2]].map((top, column) => {
+  const bottom = LOGO[row * 2 + 1][column]
+  return top === "#" ? (bottom === "#" ? "█" : "▀") : bottom === "#" ? "▄" : " "
+}).join(""))
 
 function ago(time: string, now: number): string {
   const minutes = Math.max(0, Math.round((now - Date.parse(time)) / 60_000))
@@ -61,7 +58,7 @@ export function welcome(theme: Theme, { version, name, email, host, recent, colu
   const first = name.trim().split(/\s+/)[0]
   const left = [
     "", theme.bold(truncate(`Welcome back${first ? ` ${first}` : ""}!`, leftSize)), "",
-    ...mascot(theme), "",
+    ...mascot(), "",
     theme.muted(truncate(email, leftSize)), theme.muted(truncate(`${host} · cloud sandbox`, leftSize)), "",
   ].map(center)
   const heading = (text: string) => theme.bold(theme.accent(text))
@@ -71,7 +68,7 @@ export function welcome(theme: Theme, { version, name, email, host, recent, colu
     ...(recent.length ? recent.slice(0, 4).map(session => `${theme.muted(ago(session.lastActiveAt, now).padEnd(8))}${session.title}`) : [theme.muted("No sessions yet")]),
   ].map(row => truncate(row, rightSize))
   const side = theme.accent("│")
-  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(`v${version}`)} `
+  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(truncate(`v${version}`, total - 13))} `
   const rows = left.map((row, index) => rightSize > 0
     ? `${side} ${row} ${side} ${right[index] ?? ""}${" ".repeat(rightSize - width(right[index] ?? ""))} ${side}`
     : `${side} ${row} ${side}`)
@@ -197,6 +194,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       return say(`Renamed to “${argument}”.`)
     }
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
+    if (resolved === "/browser" || name === "/web") return client.origin ? (openInBrowser(client.origin), say(client.origin)) : say("Sign in first.")
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,
         `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
@@ -226,13 +224,14 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
         return say(`Your new session runs on ${chosen.name}.`)
       }
       if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
-      // The server continues the conversation in a session of its own for the new harness.
       const source = session.id, move = moves, sent = sends
       const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId })
-      // The switch can take a while. Whatever the person moved on to in the meantime stays the current session,
-      // including a session that was still loading when the switch began.
-      const overtaken = () => session?.id !== source || move !== moves || sent !== sends
-      if (overtaken() || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
+      const moved = session?.id !== source || move !== moves
+      if (switched.id === source && !moved) {
+        // A later send still belongs to this session. Preserve its stream, transcript and any rename.
+        session = { ...session, harnessId: switched.harnessId, modelId: switched.modelId }
+        refresh()
+      } else if (moved || sent !== sends || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
       return say(`Switched to ${chosen.name}.`)
     }
     say(`Unknown command ${name}. Try /help.`)
