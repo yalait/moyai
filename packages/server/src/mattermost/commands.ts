@@ -111,7 +111,8 @@ export class MattermostCommands {
     }
     if (!this.sessions.switchHarness) return "Harness switching isn't available here."
     const linked = await this.sessions.switchHarness({ sessionId: session.id, userId: owner.account.userId,
-      harnessId, modelId, loginRevision: owner.account.revision })
+      harnessId, modelId, loginRevision: owner.account.revision, inPlace: true })
+    if (linked.id === session.id) return `Switched harness in this session. ${describe(linked)}`
     const moved = await this.messages.rebindConversation(installation, owner.senderId, owner.account.userId,
       ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation, session.id, linked.id,
       ref.thread ? tx => this.steering.move(tx, ref, owner, session.id, linked.id) : undefined)

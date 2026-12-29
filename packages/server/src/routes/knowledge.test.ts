@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { setTimeout as sleep } from "node:timers/promises"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -103,6 +106,7 @@ it("backfills once, preserves the agent through renames, and updates only the de
   let registered: object[] = []
   let identity = ""
   let deleted = false
+  let denied = false
   settings.request = async (connection, path, init) => {
     const body = init.body && JSON.parse(String(init.body))
     if (path === "/memory/settings") return Response.json({ enabled: true })
@@ -186,6 +190,13 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
     writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
   assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+  // A stalled gateway read starts the turn without the connector at the turn budget.
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: () => new Promise<Response>(() => {}),
+  }) } as unknown as BotKnowledge
+  const stalledAt = performance.now()
+  assert.equal(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), undefined)
+  assert.ok(performance.now() - stalledAt < 2_000)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
@@ -239,10 +250,31 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
     [400, "knowledge.invalid_arguments"], [422, "knowledge.invalid_arguments"],
   ] as const) {
     outage = status
+    const recorded: Record<string, unknown> = {}
+    const span = t.mock.method(trace, "getActiveSpan", () => ({
+      setAttribute(key: string, value: unknown) { recorded[key] = value },
+      setAttributes(values: Record<string, unknown>) { Object.assign(recorded, values) },
+    }))
     const failed = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
+    span.mock.restore()
     assert.equal(failed.isError, true)
     assert.ok(failed.content[0].text.startsWith(`Moyai tool error: ${errorClass}\n`), failed.content[0].text)
+    // The span keeps what the shared message hides: which status the gateway answered with.
+    assert.deepEqual(recorded, {
+      "moyai.knowledge.upstream_status": status, "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": "Error",
+    })
   }
+  // A refusal Moyai handles is not a failure, so it leaves no status behind.
+  outage = 404
+  const handled: Record<string, unknown> = {}
+  const quiet = t.mock.method(trace, "getActiveSpan", () => ({
+    setAttribute(key: string, value: unknown) { handled[key] = value },
+    setAttributes(values: Record<string, unknown>) { Object.assign(handled, values) },
+  }))
+  const upgrade = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
+  quiet.mock.restore()
+  assert.notEqual(upgrade.isError, true)
+  assert.deepEqual(handled, {})
   outage = undefined
   const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result
   assert.ok(rejected.content[0].text.startsWith("Moyai tool error: knowledge.invalid_arguments\n"), rejected.content[0].text)
@@ -270,7 +302,12 @@ it("saves to the person's team by default and personal when the gateway lists no
   assert.deepEqual(saved.map(s => s.scope), ["team", "personal", "personal", "personal"])
 })
 
-it("writes the sender's readable memories as files that rotate with every turn", async () => {
+it("writes the sender's readable memories as files that rotate with every turn", async t => {
+  const exporter = new InMemorySpanExporter()
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  t.after(() => tracer.shutdown())
+  const span = tracer.getTracer("test").startSpan("knowledge_files")
+  t.mock.method(trace, "getActiveSpan", () => span)
   const store = new MemoryStore()
   const org = { ...team, scope: "org", scope_id: "org" }
   const readable: Record<string, object[]> = {
@@ -315,6 +352,29 @@ it("writes the sender's readable memories as files that rotate with every turn",
   assert.equal(knowledgeFilesPrompt(none), undefined)
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+
+  // A stalled gateway read gives up at the turn budget instead of holding admission,
+  // and says so on the span around it. Reads that answer leave the span unmarked.
+  login.connectorRequest = () => new Promise<Response>(() => {})
+  const stalledAt = performance.now()
+  const stalled = await knowledgeFiles(store, gateway, session, "owner", undefined, 50)
+  assert.ok(performance.now() - stalledAt < 2_000)
+  assert.deepEqual(Object.keys(stalled.files).sort(), ["agent", "org", "personal", "team"].map(s => `${KNOWLEDGE_DIR}/${s}.md`))
+  assert.ok(Object.values(stalled.files).every(text => text === ""))
+  assert.deepEqual(exporter.getFinishedSpans().map(s => s.attributes), [])
+  span.end()
+  assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, { "moyai.knowledge.outcome": "budget_exceeded" })
+
+  // A page that lands after the budget does not fetch the pages behind it.
+  const pages: number[] = []
+  login.connectorRequest = async (_id: string, path: string) => {
+    pages.push(Number(new URL(path, "https://example.test").searchParams.get("page")))
+    await sleep(100)
+    return Response.json({ spaces: [team], memories: [{ ...fact, ...team }], total: 500 })
+  }
+  assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner", undefined, 50)).files).every(text => text === ""))
+  await sleep(300)
+  assert.deepEqual(pages, [1])
 })
 
 it("keeps team knowledge out of the turns of a person who turned it off", async t => {
@@ -465,4 +525,57 @@ it("blanks memory files when a later page fails and caps them below the turn bod
   assert.ok(big.count > 0)
   assert.equal(big.count + big.omitted, 1000)
   assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
+})
+
+it("moves a fact to another space by saving a copy there and removing the original", async () => {
+  const copy = randomUUID()
+  let calls: [string, string, unknown][] = []
+  let failDelete = false
+  let failCleanup = false
+  let deleted = false
+  let denied = false
+  const knowledge = new Knowledge(async (path, init) => {
+    const method = init.method ?? "GET"
+    calls.push([method, path, init.body ? JSON.parse(String(init.body)) : undefined])
+    if (method === "POST") return Response.json({ memory_id: copy })
+    if (method === "DELETE") return (path.endsWith(copy) ? failCleanup : failDelete) ? Response.json({}, { status: 500 }) : Response.json({})
+    if (path.endsWith(copy)) return Response.json({ ...fact, ...team, memory_id: copy })
+    // The original is gone once a delete went through, even when its response was lost.
+    if (denied && calls.some(([m]) => m === "DELETE")) return Response.json({}, { status: 403 })
+    if (deleted && calls.some(([m, p]) => m === "DELETE" && p.endsWith(fact.memory_id))) return Response.json({}, { status: 404 })
+    return Response.json({ ...fact, ...personal })
+  })
+  const written = () => calls.filter(([method]) => method !== "GET")
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written(), [
+    ["POST", "/v1/memory", { content: "new", scope: "team", scope_id: team.scope_id }],
+    ["DELETE", "/v1/memory/fact/" + fact.memory_id, undefined],
+  ])
+  // Naming the space it is already in is a plain edit.
+  calls = []
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "personal", personal.scope_id), { ok: true })
+  assert.deepEqual(written(), [["PUT", "/v1/memory/fact/" + fact.memory_id, { content: "new" }]])
+  // When the original cannot be removed, the copy goes too so the fact is never in both spaces.
+  calls = []
+  failDelete = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502 })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [
+    ["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id], ["DELETE", "/v1/memory/fact/" + copy],
+  ])
+  // When the copy cannot be removed either, the caller learns the fact is in both spaces.
+  calls = []
+  failCleanup = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
+  // A delete that went through behind a failed response is a finished move, so the copy stays.
+  calls = []
+  failCleanup = false
+  deleted = true
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
+  // A denied read does not prove the original is gone, so the move is not reported as done.
+  calls = []
+  denied = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
 })
